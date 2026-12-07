@@ -26,7 +26,12 @@ from bva.llm import (
 )
 from bva.nlp import parse_command, proposal_from_parsed
 from bva.nlp.parser import PAYMENT_TYPE_QUESTION
-from bva.services import ProposalStore, add_customer, add_item
+from bva.services import (
+    ProposalStore,
+    ValidationError as ServiceValidationError,
+    add_customer,
+    add_item,
+)
 
 
 @pytest.fixture
@@ -479,3 +484,35 @@ def test_groq_client_uses_injected_sdk_client(monkeypatch: pytest.MonkeyPatch) -
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "usr"},
     ]
+
+
+def test_llm_doodh_kg_mismatch_raises_litre_question(
+    llm_conn: sqlite3.Connection,
+) -> None:
+    add_item(
+        llm_conn,
+        name="doodh",
+        aliases=["milk"],
+        unit="litre",
+        price=260,
+        stock=24,
+        reorder_level=6,
+    )
+    fake = FakeLLMClient(
+        default_response={
+            "intent": "credit_sale",
+            "customer": "Bilal",
+            "items": [{"name": "doodh", "quantity": 2, "unit": "kg"}],
+            "payment_type": "credit",
+            "amount": None,
+            "date": None,
+        }
+    )
+    parsed = parse_with_llm(llm_conn, "Bilal ko 2 kilo doodh dena udhaar", fake)
+    assert parsed.source == "llm"
+    assert parsed.intent == "credit_sale"
+    assert not parsed.is_ready
+    assert any("litre" in q.lower() for q in parsed.questions)
+
+    with pytest.raises(ServiceValidationError, match="litre"):
+        proposal_from_parsed(llm_conn, ProposalStore(), parsed)

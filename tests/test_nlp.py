@@ -625,3 +625,33 @@ def test_sale_state_is_never_a_write_intent_and_cannot_make_a_proposal(
     assert combined.intent == "cash_sale"
     assert combined.is_ready
 
+
+def test_rules_doodh_kg_mismatch_raises_litre_question(
+    nlp_conn: sqlite3.Connection,
+) -> None:
+    parsed = parse_command(nlp_conn, "Bilal ko 2 kilo doodh dena udhaar")
+    assert parsed.source == "rules"
+    assert parsed.intent == "credit_sale"
+    assert not parsed.is_ready
+    assert any("litre" in q.lower() for q in parsed.questions)
+
+    with pytest.raises(ValidationError, match="litre"):
+        proposal_from_parsed(nlp_conn, ProposalStore(), parsed)
+
+
+def test_usman_chini_anday_credit_proposal_uses_catalogue_prices(
+    nlp_conn: sqlite3.Connection,
+) -> None:
+    parsed = parse_command(
+        nlp_conn, "Usman ke khate mein 3 kilo chini aur 1 dozen anday likh dena"
+    )
+    assert parsed.source == "rules"
+    assert parsed.intent == "credit_sale"
+    assert parsed.is_ready
+
+    proposal = proposal_from_parsed(nlp_conn, ProposalStore(), parsed)
+    assert proposal.type == "credit_sale"
+    assert proposal.customer_name == "Usman Tariq"
+    assert proposal.total_amount == 840
+    assert [line.unit_price for line in proposal.lines] == [160, 360]
+
