@@ -190,7 +190,7 @@ class ParsedItemSlot:
 
 @dataclass(frozen=True, slots=True)
 class ParsedCommand:
-    """Structured output of rule-based command parsing."""
+    """Structured output of command parsing (rule-based or LLM)."""
 
     raw_text: str
     normalised_text: str
@@ -203,6 +203,7 @@ class ParsedCommand:
     target_date: str | None = None
     missing_slots: tuple[str, ...] = ()
     questions: tuple[str, ...] = ()
+    source: Literal["rules", "llm"] = "rules"
 
     @property
     def is_ready(self) -> bool:
