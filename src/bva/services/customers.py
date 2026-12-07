@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from bva.db.connection import transaction
 from bva.services._helpers import (
     encode_aliases,
+    matches_substring,
     require_non_empty_text,
     write_audit_log,
 )
@@ -95,3 +96,24 @@ def get_customer_balance(conn: sqlite3.Connection, customer_id: int) -> int:
         (customer_id,),
     ).fetchone()
     return int(row["balance"])
+
+
+def list_customers(
+    conn: sqlite3.Connection, query: str | None = None
+) -> list[Customer]:
+    """List all customers, optionally filtered by case-insensitive substring on name or aliases."""
+    rows = conn.execute("SELECT * FROM customers ORDER BY id ASC;").fetchall()
+    customers = [_row_to_customer(row) for row in rows]
+    if query is None or not query.strip():
+        return customers
+    return [
+        customer
+        for customer in customers
+        if matches_substring(query, customer.name, customer.aliases)
+    ]
+
+
+def search_customers(conn: sqlite3.Connection, query: str) -> list[Customer]:
+    """Search customers by case-insensitive substring match against name and aliases."""
+    clean_query = require_non_empty_text(query, "query")
+    return list_customers(conn, query=clean_query)

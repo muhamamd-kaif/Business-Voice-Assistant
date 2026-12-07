@@ -1,14 +1,30 @@
 """Pure business logic services for the BVA ledger."""
 
-from bva.services.customers import add_customer, get_customer, get_customer_balance
+from bva.services.customers import (
+    add_customer,
+    get_customer,
+    get_customer_balance,
+    list_customers,
+    search_customers,
+)
 from bva.services.exceptions import (
     InsufficientStockError,
     LedgerError,
     NotFoundError,
+    ProposalError,
+    ProposalExpiredError,
+    ProposalStaleError,
+    ProposalStateError,
     UndoError,
     ValidationError,
 )
-from bva.services.inventory import add_item, get_item, get_item_stock
+from bva.services.inventory import (
+    add_item,
+    get_item,
+    get_item_stock,
+    list_items,
+    search_items,
+)
 from bva.services.ledger import (
     get_transaction,
     record_cash_sale,
@@ -18,10 +34,22 @@ from bva.services.ledger import (
     undo_last_transaction,
     undo_transaction,
 )
+from bva.services.proposals import (
+    ProposalStore,
+    cancel_proposal,
+    confirm_proposal,
+    create_proposal,
+    get_proposal,
+)
+from bva.services.reports import get_customer_statement_csv, get_daily_summary
 from bva.services.types import (
+    ConfirmProposalResult,
     Customer,
+    DailySummary,
     Item,
     LineItemInput,
+    Proposal,
+    ProposalLine,
     PurchaseLineInput,
     StockWarning,
     Transaction,
@@ -30,12 +58,21 @@ from bva.services.types import (
 )
 
 __all__ = [
+    "ConfirmProposalResult",
     "Customer",
+    "DailySummary",
     "InsufficientStockError",
     "Item",
     "LedgerError",
     "LineItemInput",
     "NotFoundError",
+    "Proposal",
+    "ProposalError",
+    "ProposalExpiredError",
+    "ProposalLine",
+    "ProposalStaleError",
+    "ProposalStateError",
+    "ProposalStore",
     "PurchaseLineInput",
     "StockWarning",
     "Transaction",
@@ -45,15 +82,25 @@ __all__ = [
     "ValidationError",
     "add_customer",
     "add_item",
+    "cancel_proposal",
+    "confirm_proposal",
+    "create_proposal",
     "get_customer",
     "get_customer_balance",
+    "get_customer_statement_csv",
+    "get_daily_summary",
     "get_item",
     "get_item_stock",
+    "get_proposal",
     "get_transaction",
+    "list_customers",
+    "list_items",
     "record_cash_sale",
     "record_credit_sale",
     "record_payment",
     "record_stock_purchase",
+    "search_customers",
+    "search_items",
     "undo_last_transaction",
     "undo_transaction",
 ]

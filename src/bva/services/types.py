@@ -92,3 +92,52 @@ class TransactionResult:
 
     transaction: Transaction
     low_stock_warnings: tuple[StockWarning, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DailySummary:
+    """Daily financial summary computed in Pakistan Standard Time (UTC+5)."""
+
+    date: str
+    total_sales: int
+    cash_sales: int
+    credit_given: int
+    payments_received: int
+    transaction_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class ProposalLine:
+    """Preview line item inside a pending transaction proposal."""
+
+    item_id: int
+    item_name: str
+    unit: str
+    quantity: Decimal
+    unit_price: int
+    line_total: int
+
+
+@dataclass(frozen=True, slots=True)
+class Proposal:
+    """Uncommitted transaction proposal awaiting explicit user confirmation."""
+
+    proposal_id: str
+    type: str
+    customer_id: int | None
+    customer_name: str | None
+    lines: tuple[ProposalLine, ...]
+    total_amount: int
+    source_text: str
+    status: str
+    created_at: str
+    expires_at: str
+    transaction_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ConfirmProposalResult:
+    """Result returned after confirming a proposal and committing to the ledger."""
+
+    proposal: Proposal
+    transaction_result: TransactionResult

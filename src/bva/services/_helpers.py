@@ -100,6 +100,16 @@ def require_non_empty_text(value: object, field_name: str) -> str:
     return value.strip()
 
 
+def matches_substring(needle: str, name: str, aliases: Sequence[str]) -> bool:
+    """Return True if needle is a case-insensitive substring of name or any alias."""
+    folded = needle.strip().casefold()
+    if not folded:
+        return True
+    if folded in name.casefold():
+        return True
+    return any(folded in alias.casefold() for alias in aliases)
+
+
 def write_audit_log(
     conn: sqlite3.Connection,
     action: str,

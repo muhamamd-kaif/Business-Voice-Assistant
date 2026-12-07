@@ -211,13 +211,15 @@ Sahi hai?  [Haan]  [Nahi]
 
 ## 11. API (FastAPI) Outline
 
-- `POST /process`: body: text or audio file; returns a proposed transaction (not committed) or an answer for read-only intents, plus a `proposal_id`.
-- `POST /confirm/{proposal_id}`: commit the proposal.
-- `POST /cancel/{proposal_id}`: discard the proposal.
-- `POST /undo`: reverse the last transaction.
-- `GET /customers/{id}/balance`, `GET /items/{id}/stock`, `GET /summary/daily`
-- `GET/POST /items`, `GET/POST /customers`
-- `GET /export/customer/{id}.csv`
+- `POST /proposals`: body: structured transaction request (`type`, `customer_id`, `lines` or `amount`); returns a proposed transaction preview with `proposal_id` without writing to the ledger.
+- `POST /proposals/{proposal_id}/confirm`: revalidate catalogue prices/stock and commit the proposal.
+- `POST /proposals/{proposal_id}/cancel`: discard the proposal.
+- `POST /process`: (Phase 3+) body: text or audio file; parses natural language into a proposal or answers read-only intents.
+- `POST /undo`: reverse the last non-reversed transaction.
+- `GET/POST /items`, `GET /items/{item_id}`, `GET /items/{item_id}/stock`
+- `GET/POST /customers`, `GET /customers/{customer_id}`, `GET /customers/{customer_id}/balance`
+- `GET /summary/daily`
+- `GET /export/customer/{customer_id}.csv`
 
 ## 12. MCP Tools Outline
 

@@ -108,4 +108,5 @@ END;
 def init_db(conn: sqlite3.Connection) -> None:
     """Create all tables, indexes, and append-only triggers if not present."""
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA journal_mode = WAL;")
     conn.executescript(SCHEMA_SQL)

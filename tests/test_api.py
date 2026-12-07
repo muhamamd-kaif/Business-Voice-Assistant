@@ -1,0 +1,297 @@
+"""FastAPI TestClient tests for Phase 2 endpoints, proposals, and concurrency."""
+
+from __future__ import annotations
+
+import csv
+import io
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from bva.api import create_app
+from bva.db import connect
+
+
+def _ledger_counts(db_path: Path) -> tuple[int, int, int]:
+    conn = connect(db_path)
+    try:
+        tx_count = conn.execute("SELECT COUNT(*) FROM transactions;").fetchone()[0]
+        line_count = conn.execute(
+            "SELECT COUNT(*) FROM transaction_lines;"
+        ).fetchone()[0]
+        audit_count = conn.execute("SELECT COUNT(*) FROM audit_log;").fetchone()[0]
+        return tx_count, line_count, audit_count
+    finally:
+        conn.close()
+
+
+def test_items_and_customers_crud_search_and_strict_money(tmp_path: Path) -> None:
+    db_path = tmp_path / "api_crud.db"
+    client = TestClient(create_app(db_path))
+
+    # Create items
+    r1 = client.post(
+        "/items",
+        json={
+            "name": "chawal",
+            "aliases": ["rice"],
+            "unit": "kg",
+            "price": 280,
+            "stock": 10,
+            "reorder_level": 2,
+        },
+    )
+    assert r1.status_code == 201
+    chawal = r1.json()
+    assert chawal["price"] == 280
+
+    # Float money rejected at API boundary
+    bad_item = client.post(
+        "/items",
+        json={"name": "oil", "unit": "litre", "price": 499.5, "stock": 5},
+    )
+    assert bad_item.status_code == 422
+
+    # List & search items
+    assert len(client.get("/items").json()) == 1
+    assert [i["name"] for i in client.get("/items", params={"q": "RICE"}).json()] == [
+        "chawal"
+    ]
+    assert client.get(f"/items/{chawal['id']}").json()["name"] == "chawal"
+    assert client.get(f"/items/{chawal['id']}/stock").json()["stock"] == "10"
+
+    # Create & query customer
+    c_res = client.post(
+        "/customers",
+        json={"name": "Ali Raza", "aliases": ["Alee"], "phone": "03001234567"},
+    )
+    assert c_res.status_code == 201
+    ali = c_res.json()
+    assert [c["name"] for c in client.get("/customers", params={"q": "lee"}).json()] == [
+        "Ali Raza"
+    ]
+    assert client.get(f"/customers/{ali['id']}").json()["name"] == "Ali Raza"
+    assert client.get(f"/customers/{ali['id']}/balance").json()["balance"] == 0
+
+
+def test_proposal_writes_nothing_before_confirm_and_cannot_confirm_twice(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "api_proposal.db"
+    client = TestClient(create_app(db_path))
+
+    chawal = client.post(
+        "/items",
+        json={"name": "chawal", "unit": "kg", "price": 280, "stock": 10},
+    ).json()
+    ali = client.post("/customers", json={"name": "Ali Raza"}).json()
+
+    counts_before_proposal = _ledger_counts(db_path)
+    assert counts_before_proposal == (0, 0, 2)  # only item + customer audit entries
+
+    # Create credit_sale proposal: must preview catalogue unit_price & total without touching ledger
+    prop_res = client.post(
+        "/proposals",
+        json={
+            "type": "credit_sale",
+            "customer_id": ali["id"],
+            "lines": [{"item_id": chawal["id"], "quantity": "2.5"}],
+            "source_text": "dhai kilo chawal Ali ke khate mein",
+        },
+    )
+    assert prop_res.status_code == 201
+    proposal = prop_res.json()
+    assert proposal["status"] == "pending"
+    assert proposal["lines"][0]["unit_price"] == 280
+    assert proposal["lines"][0]["line_total"] == 700
+    assert proposal["total_amount"] == 700
+
+    # Prove NOTHING reached the ledger or audit log before confirm
+    assert _ledger_counts(db_path) == counts_before_proposal
+    assert client.get(f"/customers/{ali['id']}/balance").json()["balance"] == 0
+    assert client.get(f"/items/{chawal['id']}/stock").json()["stock"] == "10"
+
+    # Confirm once -> commits to ledger
+    confirm_res = client.post(f"/proposals/{proposal['proposal_id']}/confirm")
+    assert confirm_res.status_code == 200
+    body = confirm_res.json()
+    assert body["proposal"]["status"] == "confirmed"
+    assert body["transaction"]["total_amount"] == 700
+    assert client.get(f"/customers/{ali['id']}/balance").json()["balance"] == 700
+    assert client.get(f"/items/{chawal['id']}/stock").json()["stock"] == "7.5"
+
+    counts_after_confirm = _ledger_counts(db_path)
+    assert counts_after_confirm == (1, 1, 3)
+
+    # Confirming the same proposal a second time must fail with 409 and write nothing
+    second_confirm = client.post(f"/proposals/{proposal['proposal_id']}/confirm")
+    assert second_confirm.status_code == 409
+    assert _ledger_counts(db_path) == counts_after_confirm
+    assert client.get(f"/customers/{ali['id']}/balance").json()["balance"] == 700
+
+
+def test_confirm_proposal_returns_409_with_fresh_preview_when_price_changes(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "api_stale.db"
+    client = TestClient(create_app(db_path))
+
+    chawal = client.post(
+        "/items",
+        json={"name": "chawal", "unit": "kg", "price": 280, "stock": 10},
+    ).json()
+    ali = client.post("/customers", json={"name": "Ali Raza"}).json()
+
+    proposal = client.post(
+        "/proposals",
+        json={
+            "type": "credit_sale",
+            "customer_id": ali["id"],
+            "lines": [{"item_id": chawal["id"], "quantity": 2}],
+        },
+    ).json()
+    assert proposal["total_amount"] == 560
+
+    # Catalogue price increases before confirm
+    conn = connect(db_path)
+    try:
+        conn.execute("UPDATE items SET price = 310 WHERE id = ?;", (chawal["id"],))
+    finally:
+        conn.close()
+
+    stale_res = client.post(f"/proposals/{proposal['proposal_id']}/confirm")
+    assert stale_res.status_code == 409
+    stale_body = stale_res.json()
+    assert "proposal" in stale_body
+    assert stale_body["proposal"]["total_amount"] == 620
+    assert stale_body["proposal"]["lines"][0]["unit_price"] == 310
+    assert stale_body["proposal"]["status"] == "pending"
+
+    # Nothing was committed on 409
+    assert _ledger_counts(db_path) == (0, 0, 2)
+    assert client.get(f"/customers/{ali['id']}/balance").json()["balance"] == 0
+
+
+def test_cancel_and_expiry_of_proposals(tmp_path: Path) -> None:
+    db_path = tmp_path / "api_expiry.db"
+    now = datetime(2026, 12, 7, 6, 0, 0, tzinfo=timezone.utc)
+    client = TestClient(
+        create_app(db_path, proposal_ttl_seconds=30, now_fn=lambda: now)
+    )
+
+    item = client.post(
+        "/items",
+        json={"name": "anday", "unit": "dozen", "price": 360, "stock": 10},
+    ).json()
+
+    # Cancel discards proposal cleanly
+    p_cancel = client.post(
+        "/proposals",
+        json={"type": "cash_sale", "lines": [{"item_id": item["id"], "quantity": 1}]},
+    ).json()
+    cancel_res = client.post(f"/proposals/{p_cancel['proposal_id']}/cancel")
+    assert cancel_res.status_code == 200
+    assert cancel_res.json()["status"] == "cancelled"
+    assert client.post(f"/proposals/{p_cancel['proposal_id']}/confirm").status_code == 409
+
+    # Expiry returns 410 and never commits
+    p_exp = client.post(
+        "/proposals",
+        json={"type": "cash_sale", "lines": [{"item_id": item["id"], "quantity": 1}]},
+    ).json()
+    now = now + timedelta(seconds=31)
+    exp_res = client.post(f"/proposals/{p_exp['proposal_id']}/confirm")
+    assert exp_res.status_code == 410
+    assert _ledger_counts(db_path) == (0, 0, 1)
+
+
+def test_summary_undo_and_csv_export_endpoints(tmp_path: Path) -> None:
+    db_path = tmp_path / "api_reports.db"
+    client = TestClient(create_app(db_path))
+
+    item = client.post(
+        "/items",
+        json={"name": "daal", "unit": "kg", "price": 300, "stock": 10},
+    ).json()
+    ali = client.post("/customers", json={"name": "Ali Raza"}).json()
+
+    # Credit sale Rs 600
+    p1 = client.post(
+        "/proposals",
+        json={
+            "type": "credit_sale",
+            "customer_id": ali["id"],
+            "lines": [{"item_id": item["id"], "quantity": 2}],
+        },
+    ).json()
+    assert client.post(f"/proposals/{p1['proposal_id']}/confirm").status_code == 200
+
+    # Payment Rs 250
+    p2 = client.post(
+        "/proposals",
+        json={
+            "type": "payment_received",
+            "customer_id": ali["id"],
+            "amount": 250,
+        },
+    ).json()
+    assert client.post(f"/proposals/{p2['proposal_id']}/confirm").status_code == 200
+
+    summary = client.get("/summary/daily").json()
+    assert summary["credit_given"] == 600
+    assert summary["cash_sales"] == 0
+    assert summary["total_sales"] == 600
+    assert summary["payments_received"] == 250
+    assert summary["transaction_count"] == 2
+
+    # Undo reverses the payment
+    undo_res = client.post("/undo")
+    assert undo_res.status_code == 200
+    assert undo_res.json()["transaction"]["type"] == "reversal"
+    assert client.get(f"/customers/{ali['id']}/balance").json()["balance"] == 600
+
+    # CSV export includes all 3 entries
+    csv_res = client.get(f"/export/customer/{ali['id']}.csv")
+    assert csv_res.status_code == 200
+    assert csv_res.headers["content-type"].startswith("text/csv")
+    rows = list(csv.DictReader(io.StringIO(csv_res.text)))
+    assert len(rows) == 3
+    assert [int(r["running_balance_rs"]) for r in rows] == [600, 350, 600]
+
+
+def test_multithreaded_api_requests_use_request_scoped_connections(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "api_threads.db"
+    client = TestClient(create_app(db_path))
+
+    item = client.post(
+        "/items",
+        json={"name": "chini", "unit": "kg", "price": 160, "stock": 100},
+    ).json()
+
+    def _run_cash_sale(idx: int) -> int:
+        prop = client.post(
+            "/proposals",
+            json={
+                "type": "cash_sale",
+                "lines": [{"item_id": item["id"], "quantity": 1}],
+                "source_text": f"thread sale {idx}",
+            },
+        )
+        assert prop.status_code == 201
+        pid = prop.json()["proposal_id"]
+        conf = client.post(f"/proposals/{pid}/confirm")
+        assert conf.status_code == 200
+        # Interleave a read request in the same worker thread
+        stock_res = client.get(f"/items/{item['id']}/stock")
+        assert stock_res.status_code == 200
+        return conf.json()["transaction"]["id"]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        tx_ids = list(pool.map(_run_cash_sale, range(12)))
+
+    assert len(set(tx_ids)) == 12
+    assert client.get(f"/items/{item['id']}/stock").json()["stock"] == "88"

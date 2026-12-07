@@ -9,10 +9,11 @@ from pathlib import Path
 
 
 def connect(db_path: str | Path) -> sqlite3.Connection:
-    """Open a SQLite connection with foreign keys and Row factory enabled."""
-    conn = sqlite3.connect(str(db_path), isolation_level=None)
+    """Open a SQLite connection with foreign keys, busy timeout, and Row factory enabled."""
+    conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
     return conn
 
 

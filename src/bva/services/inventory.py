@@ -12,6 +12,7 @@ from bva.services._helpers import (
     decimal_from_db,
     decimal_to_db,
     encode_aliases,
+    matches_substring,
     parse_decimal,
     require_int_money,
     require_non_empty_text,
@@ -104,3 +105,18 @@ def get_item_stock(conn: sqlite3.Connection, item_id: int) -> Decimal:
     if row is None:
         raise NotFoundError(f"Item {item_id} not found.")
     return decimal_from_db(row["stock"])
+
+
+def list_items(conn: sqlite3.Connection, query: str | None = None) -> list[Item]:
+    """List all items, optionally filtered by case-insensitive substring on name or aliases."""
+    rows = conn.execute("SELECT * FROM items ORDER BY id ASC;").fetchall()
+    items = [_row_to_item(row) for row in rows]
+    if query is None or not query.strip():
+        return items
+    return [item for item in items if matches_substring(query, item.name, item.aliases)]
+
+
+def search_items(conn: sqlite3.Connection, query: str) -> list[Item]:
+    """Search items by case-insensitive substring match against name and aliases."""
+    clean_query = require_non_empty_text(query, "query")
+    return list_items(conn, query=clean_query)
