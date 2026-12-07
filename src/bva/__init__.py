@@ -1,0 +1,1 @@
+"""Business Voice Assistant package."""
