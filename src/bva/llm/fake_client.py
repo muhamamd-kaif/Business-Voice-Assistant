@@ -50,6 +50,10 @@ class FakeLLMClient:
             }
         )
 
+    def complete_json(self, system_prompt: str, user_prompt: str) -> str:
+        """Alias for complete() returning raw JSON string."""
+        return self.complete(system_prompt, user_prompt)
+
 
 def _serialise(value: str | dict[str, Any]) -> str:
     if isinstance(value, str):

@@ -10,7 +10,7 @@ from groq import Groq
 
 from bva.llm.client import LLMError
 
-DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
 
 
 class GroqLLMClient:
@@ -56,4 +56,8 @@ class GroqLLMClient:
         if not content:
             raise LLMError("Groq returned an empty completion.")
         return content
+
+    def complete_json(self, system_prompt: str, user_prompt: str) -> str:
+        """Alias for complete() returning raw JSON string."""
+        return self.complete(system_prompt, user_prompt)
 

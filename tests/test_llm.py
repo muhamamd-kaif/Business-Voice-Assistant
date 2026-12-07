@@ -331,13 +331,13 @@ def test_parse_with_llm_handles_bad_json_and_errors_safely(
 ) -> None:
     bad_json_client = FakeLLMClient(default_response="not valid json at all")
     res1 = parse_with_llm(llm_conn, "kuch ajeeb baat", bad_json_client)
-    assert res1.source == "llm"
+    assert res1.source == "rules"
     assert res1.intent == "unknown"
     assert res1.understood is False
 
     err_client = FakeLLMClient(error=LLMError("timeout"))
     res2 = parse_with_llm(llm_conn, "kuch ajeeb baat", err_client)
-    assert res2.source == "llm"
+    assert res2.source == "rules"
     assert res2.intent == "unknown"
     assert res2.understood is False
 
@@ -345,6 +345,43 @@ def test_parse_with_llm_handles_bad_json_and_errors_safely(
     assert empty_res.source == "llm"
     assert empty_res.understood is False
     assert len(err_client.calls) == 1  # empty input did not invoke LLM
+
+
+def test_parse_with_llm_falls_back_to_rules_on_unknown_or_validation_error(
+    llm_conn: sqlite3.Connection,
+) -> None:
+    unknown_client = FakeLLMClient(
+        default_response={
+            "intent": "unknown",
+            "customer": None,
+            "items": [],
+            "payment_type": "unknown",
+            "amount": None,
+            "date": None,
+        }
+    )
+    res_unknown = parse_with_llm(llm_conn, "Bilal ne 300 rupay diye", unknown_client)
+    assert res_unknown.source == "rules"
+    assert res_unknown.intent == "payment_received"
+    assert res_unknown.understood is True
+    assert res_unknown.amount == 300
+
+    invalid_client = FakeLLMClient(
+        default_response={
+            "intent": "credit_sale",
+            "customer": "Ali",
+            "items": [{"name": "chawal", "quantity": 2, "unit": "kg", "price": 280}],
+            "payment_type": "credit",
+            "amount": None,
+            "date": None,
+        }
+    )
+    res_invalid = parse_with_llm(
+        llm_conn, "Ali ko 2 kilo chawal udhaar do", invalid_client
+    )
+    assert res_invalid.source == "rules"
+    assert res_invalid.intent == "credit_sale"
+    assert res_invalid.understood is True
 
 
 # ---------------------------------------------------------------------------

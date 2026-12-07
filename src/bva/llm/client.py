@@ -205,7 +205,7 @@ def _payload_to_parsed_command(
     payload: LLMParsedPayload,
 ) -> ParsedCommand:
     if payload.intent == "unknown":
-        return _unknown_llm_command(raw_text, norm)
+        return parse_command(conn, raw_text)
 
     if payload.intent == "undo_last":
         return ParsedCommand(
@@ -403,7 +403,7 @@ def parse_with_llm(
         raw_response = client.complete(prompt, user_prompt)
         payload = parse_llm_json(raw_response)
     except (LLMError, json.JSONDecodeError, ValidationError, ValueError):
-        return _unknown_llm_command(text, norm)
+        return parse_command(conn, text)
 
     return _payload_to_parsed_command(conn, text, norm, payload)
 
