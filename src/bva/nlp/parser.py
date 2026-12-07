@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Literal
@@ -18,6 +18,7 @@ from bva.services import (
     PurchaseLineInput,
     ValidationError,
     create_proposal,
+    get_item,
     list_customers,
     list_items,
 )
@@ -33,16 +34,30 @@ IntentName = Literal[
     "stock_query",
     "daily_summary",
     "undo_last",
+    "sale",  # internal pending state: becomes credit_sale/cash_sale once payment_type is known
     "unknown",
 ]
 
+# "sale" is deliberately NOT a write intent: it can never create a proposal.
 WRITE_INTENTS = frozenset(
     {"credit_sale", "cash_sale", "payment_received", "stock_purchase"}
 )
 
 _UNITS = frozenset(
-    {"kg", "dozen", "packet", "seer", "litre", "piece", "gram"}
+    {"kg", "dozen", "packet", "seer", "litre", "piece", "gram", "ml"}
 )
+
+# Only these spoken->catalogue unit pairs are converted automatically, as exact
+# (numerator, denominator) ratios applied with Decimal. Everything else (e.g. seer)
+# must be clarified with the user, never silently changed.
+_SAFE_UNIT_CONVERSIONS: dict[tuple[str, str], tuple[int, int]] = {
+    ("gram", "kg"): (1, 1000),
+    ("kg", "gram"): (1000, 1),
+    ("ml", "litre"): (1, 1000),
+    ("litre", "ml"): (1000, 1),
+}
+
+PAYMENT_TYPE_QUESTION = "Cash hai ya udhaar?"
 
 _KE_VARIANTS = ("ke", "k", "ky", "ki", "ka")
 _MEIN_VARIANTS = ("mein", "may", "me", "main", "mai")
@@ -268,6 +283,43 @@ def _resolve_customer_slot(
     return res, [], []
 
 
+def _format_quantity(quantity: Decimal) -> str:
+    if quantity == quantity.to_integral_value():
+        return str(int(quantity))
+    return format(quantity.normalize(), "f")
+
+
+def _reconcile_unit(
+    slot: ParsedItemSlot, catalogue_name: str, catalogue_unit: str
+) -> tuple[ParsedItemSlot, str | None]:
+    """Compare the spoken unit with the catalogue unit.
+
+    Returns the (possibly converted) slot and an optional clarification question.
+    Only gram<->kg and ml<->litre are converted automatically (Decimal, exact);
+    any other mismatch (including seer) is left untouched and turned into a question.
+    """
+    if slot.unit is None or slot.unit == catalogue_unit:
+        return slot, None
+
+    ratio = _SAFE_UNIT_CONVERSIONS.get((slot.unit, catalogue_unit))
+    if ratio is not None:
+        if slot.quantity is None:
+            return replace(slot, unit=catalogue_unit), None
+        numerator, denominator = ratio
+        converted = slot.quantity * Decimal(numerator) / Decimal(denominator)
+        return replace(slot, quantity=converted, unit=catalogue_unit), None
+
+    label = catalogue_name[:1].upper() + catalogue_name[1:]
+    if slot.quantity is None:
+        question = f"{label} {catalogue_unit} mein hota hai, kitne {catalogue_unit} likhun?"
+    else:
+        question = (
+            f"{label} {catalogue_unit} mein hota hai, "
+            f"{_format_quantity(slot.quantity)} {catalogue_unit} likhun?"
+        )
+    return slot, question
+
+
 def _resolve_item_slots(
     conn: sqlite3.Connection,
     slots: list[ParsedItemSlot],
@@ -295,7 +347,15 @@ def _resolve_item_slots(
             unit=slot.unit,
             resolution=res,
         )
+        unit_question: str | None = None
+        if res.match is not None:
+            catalogue_item = get_item(conn, res.match.id)
+            enriched, unit_question = _reconcile_unit(
+                enriched, catalogue_item.name, catalogue_item.unit
+            )
         resolved_slots.append(enriched)
+        if unit_question is not None:
+            questions.append(unit_question)
 
         if res.status == "not_found":
             questions.append(
@@ -307,11 +367,12 @@ def _resolve_item_slots(
                 f"Item '{slot.raw_name}' se aik se zyada items milte hain: {options}. Konsa chahiye?"
             )
 
-        if slot.quantity is None:
+        if enriched.quantity is None:
             if "quantity" not in missing:
                 missing.append("quantity")
-            item_label = res.match.name if res.match else slot.raw_name
-            questions.append(f"'{item_label}' ki kitni miqdar chahiye?")
+            if unit_question is None:
+                item_label = res.match.name if res.match else slot.raw_name
+                questions.append(f"'{item_label}' ki kitni miqdar chahiye?")
 
     return tuple(resolved_slots), missing, questions
 
@@ -814,16 +875,48 @@ def _parse_stock_purchase(
     )
 
 
+PaymentType = Literal["credit", "cash"]
+
+
+def decide_payment_type(
+    norm: str, customer_present: bool
+) -> PaymentType | None:
+    """Decide credit vs cash for a sale; the single shared rule (reusable by an LLM layer).
+
+    - Explicit credit cues (khate/udhaar/likh do ...) -> "credit".
+    - Explicit cash cues (cash/naqad/becha ...) -> "cash".
+    - Both kinds of cue (contradiction) -> None (ask).
+    - No cue: a walk-in sale (no customer named) is "cash"; if a customer is named
+      it is None, so the caller must ask "Cash hai ya udhaar?" instead of guessing.
+    """
+    credit_cue = _contains_phrase(norm, _CREDIT_CUES) or _contains_phrase(
+        norm, _CREDIT_VERBS
+    )
+    cash_cue = _contains_phrase(norm, _CASH_EXPLICIT_WORDS)
+    if credit_cue and cash_cue:
+        return None
+    if credit_cue:
+        return "credit"
+    if cash_cue:
+        return "cash"
+    return None if customer_present else "cash"
+
+
 def _parse_sale(
     conn: sqlite3.Connection,
     raw_text: str,
     norm: str,
     *,
-    intent: Literal["credit_sale", "cash_sale"],
     protected_tokens: set[str],
 ) -> ParsedCommand:
     customer_name, item_text = _extract_customer_and_item_text(
         conn, norm, protected_tokens
+    )
+    payment_type = decide_payment_type(norm, customer_present=customer_name is not None)
+    intent: IntentName = (
+        "sale"
+        if payment_type is None
+        else ("credit_sale" if payment_type == "credit" else "cash_sale")
     )
     raw_slots = _parse_sale_items_list(item_text)
 
@@ -852,6 +945,10 @@ def _parse_sale(
             "",
         )
         questions.extend(cust_questions)
+
+    if intent == "sale":
+        missing.append("payment_type")
+        questions.append(PAYMENT_TYPE_QUESTION)
 
     return ParsedCommand(
         raw_text=raw_text,
@@ -940,25 +1037,9 @@ def parse_command(conn: sqlite3.Connection, text: str) -> ParsedCommand:
     ) and not has_cash:
         return _parse_payment_received(conn, text, norm, protected_tokens)
 
-    # 7. Credit sale
-    if has_credit:
-        return _parse_sale(
-            conn,
-            text,
-            norm,
-            intent="credit_sale",
-            protected_tokens=protected_tokens,
-        )
-
-    # 8. Cash sale
-    if has_cash:
-        return _parse_sale(
-            conn,
-            text,
-            norm,
-            intent="cash_sale",
-            protected_tokens=protected_tokens,
-        )
+    # 7. Sale (credit, cash, or the internal pending "sale" state when payment_type is unknown)
+    if has_credit or has_cash:
+        return _parse_sale(conn, text, norm, protected_tokens=protected_tokens)
 
     return ParsedCommand(
         raw_text=text,
@@ -982,6 +1063,11 @@ def proposal_from_parsed(
             parsed.questions[0]
             if parsed.questions
             else "Cannot create proposal from an ununderstood command."
+        )
+
+    if parsed.intent == "sale":
+        raise ValidationError(
+            parsed.questions[-1] if parsed.questions else PAYMENT_TYPE_QUESTION
         )
 
     if parsed.intent not in WRITE_INTENTS:

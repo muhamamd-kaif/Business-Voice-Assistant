@@ -158,6 +158,8 @@ business-voice-assistant/
 
 If a required slot is missing, the agent asks a follow-up question instead of guessing.
 
+`sale` is an internal pending state (not a user-facing intent): it becomes `credit_sale` or `cash_sale` once `payment_type` is known, and it can never create a proposal.
+
 ## 8. Agent Flow (LangGraph)
 
 ```

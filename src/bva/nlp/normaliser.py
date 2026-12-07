@@ -38,6 +38,12 @@ _UNIT_MAP: dict[str, str] = {
     "pcs": "piece",
     "pc": "piece",
     "adad": "piece",
+    "ml": "ml",
+    "mls": "ml",
+    "millilitre": "ml",
+    "millilitres": "ml",
+    "milliliter": "ml",
+    "milliliters": "ml",
     "gram": "gram",
     "grams": "gram",
     "gm": "gram",
@@ -246,7 +252,8 @@ def normalise(text: str) -> str:
     cleaned = re.sub(
         r"(\d+(?:\.\d+)?)(kilo|kilos|kilogram|kilograms|kgs|kg|dozen|dozens|darjan|"
         r"packet|packets|pack|packs|pkt|pkts|seer|seers|ser|litre|litres|liter|liters|"
-        r"ltr|ltrs|piece|pieces|pcs|pc|adad|gram|grams|gms|gm|rs|rupay|rupees)\b",
+        r"ltr|ltrs|piece|pieces|pcs|pc|adad|gram|grams|gms|gm|"
+        r"millilitres|millilitre|milliliters|milliliter|mls|ml|rs|rupay|rupees)\b",
         r"\1 \2",
         cleaned,
     )

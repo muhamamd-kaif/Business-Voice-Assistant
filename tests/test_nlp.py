@@ -8,12 +8,14 @@ from decimal import Decimal
 import pytest
 
 from bva.nlp import (
+    ParsedCommand,
     normalise,
     parse_command,
     proposal_from_parsed,
     resolve_customer,
     resolve_item,
 )
+from bva.nlp.parser import WRITE_INTENTS, decide_payment_type
 from bva.services import ProposalStore, ValidationError, add_customer, add_item
 
 
@@ -367,18 +369,18 @@ def test_proposal_from_parsed_uses_catalogue_prices_and_writes_nothing(
 
 # 4 real failing phrases + 10 similar variants each (44 regression cases)
 ROBUSTNESS_REGRESSION_CASES: list[tuple[str, str, str, list[tuple[str, Decimal]]]] = [
-    # --- Group 1: "Ali k khaa=tay may 2 darjan ande 2 kilo doodh likh do" + 10 variants ---
-    ("Ali k khaa=tay may 2 darjan ande 2 kilo doodh likh do", "credit_sale", "Ali Raza", [("anday", Decimal("2")), ("doodh", Decimal("2"))]),
-    ("Ali ke khate mein 2 dozen anday 2 kg doodh likh do", "credit_sale", "Ali Raza", [("anday", Decimal("2")), ("doodh", Decimal("2"))]),
+    # --- Group 1: "Ali k khaa=tay may 2 darjan ande 2 litre doodh likh do" + 10 variants ---
+    ("Ali k khaa=tay may 2 darjan ande 2 litre doodh likh do", "credit_sale", "Ali Raza", [("anday", Decimal("2")), ("doodh", Decimal("2"))]),
+    ("Ali ke khate mein 2 dozen anday 2 litre doodh likh do", "credit_sale", "Ali Raza", [("anday", Decimal("2")), ("doodh", Decimal("2"))]),
     ("Ali ky khatay main 2 darjan ande 1 litre doodh likh dein", "credit_sale", "Ali Raza", [("anday", Decimal("2")), ("doodh", Decimal("1"))]),
     ("Ali ki khaatay mai 1 kilo chawal 2 kilo chini likh de", "credit_sale", "Ali Raza", [("chawal", Decimal("1")), ("chini", Decimal("2"))]),
     ("Bilal k khatay may 2 dozen ande 3 kilo atta likh lo", "credit_sale", "Bilal Ahmed", [("anday", Decimal("2")), ("atta", Decimal("3"))]),
     ("yaar Ali k khaa=tay me 2 kilo chawal 1 packet namak likh dena", "credit_sale", "Ali Raza", [("chawal", Decimal("2")), ("namak", Decimal("1"))]),
-    ("bhai Usman ky khatay mai 2 darjan ande 2 kilo doodh likh=do", "credit_sale", "Usman Tariq", [("anday", Decimal("2")), ("doodh", Decimal("2"))]),
+    ("bhai Usman ky khatay mai 2 darjan ande 2 litre doodh likh=do", "credit_sale", "Usman Tariq", [("anday", Decimal("2")), ("doodh", Decimal("2"))]),
     ("Umer k khate may 1.5 kilo chini 2 litre doodh likh dein", "credit_sale", "Umer Farooq", [("chini", Decimal("1.5")), ("doodh", Decimal("2"))]),
     ("Ali k khaatay main dhai kilo chawal 2 packet namak likh de", "credit_sale", "Ali Raza", [("chawal", Decimal("2.5")), ("namak", Decimal("2"))]),
     ("zara Bilal k khatay may 2 kilo atta 1 dozen ande likh do bhai", "credit_sale", "Bilal Ahmed", [("atta", Decimal("2")), ("anday", Decimal("1"))]),
-    ("Ali ka khata me 2 darjan ande 2 kilo doodh likh lo sahab", "credit_sale", "Ali Raza", [("anday", Decimal("2")), ("doodh", Decimal("2"))]),
+    ("Ali ka khata me 2 darjan ande 2 litre doodh likh lo sahab", "credit_sale", "Ali Raza", [("anday", Decimal("2")), ("doodh", Decimal("2"))]),
 
     # --- Group 2: "yr usman ka kitna hisaab hua?" + 10 variants ---
     ("yr usman ka kitna hisaab hua?", "balance_query", "Usman Tariq", []),
@@ -412,7 +414,7 @@ ROBUSTNESS_REGRESSION_CASES: list[tuple[str, str, str, list[tuple[str, Decimal]]
     ("3 kg chawal ali k khatay mai likh dein", "credit_sale", "Ali Raza", [("chawal", Decimal("3"))]),
     ("1 dozen ande bilal ky khaatay main likh de", "credit_sale", "Bilal Ahmed", [("anday", Decimal("1"))]),
     ("dhai kilo atta usman k khate me likh dena", "credit_sale", "Usman Tariq", [("atta", Decimal("2.5"))]),
-    ("2 kilo doodh ali k khaa=tay may likh lo", "credit_sale", "Ali Raza", [("doodh", Decimal("2"))]),
+    ("2 litre doodh ali k khaa=tay may likh lo", "credit_sale", "Ali Raza", [("doodh", Decimal("2"))]),
     ("yr 2 kilo chini umer k khatay may likh lo bhai", "credit_sale", "Umer Farooq", [("chini", Decimal("2"))]),
     ("1 litre cooking oil bilal ki khatay mein likh de", "credit_sale", "Bilal Ahmed", [("cooking oil", Decimal("1"))]),
     ("adha kilo chini aur 1 packet namak umer k khatay may likh lo", "credit_sale", "Umer Farooq", [("chini", Decimal("0.5")), ("namak", Decimal("1"))]),
@@ -498,9 +500,128 @@ def test_kitna_dena_vs_item_dena_intent_distinction(
     assert p_bal.customer_resolution.match.name == "Ali Raza"  # type: ignore[union-attr]
 
     p_sale = parse_command(nlp_conn, "Ali ko 2 kilo chawal dena")
-    assert p_sale.intent == "cash_sale"
-    assert p_sale.is_ready
+    assert p_sale.intent == "sale"
+    assert not p_sale.is_ready
+    assert p_sale.missing_slots == ("payment_type",)
+    assert "Cash hai ya udhaar?" in p_sale.questions
     assert p_sale.customer_resolution.match.name == "Ali Raza"  # type: ignore[union-attr]
     assert p_sale.items[0].resolution.match.name == "chawal"  # type: ignore[union-attr]
     assert p_sale.items[0].quantity == Decimal("2")
+
+
+def _question_text(parsed: ParsedCommand) -> str:
+    return " | ".join(parsed.questions)
+
+
+def test_unit_mismatch_asks_instead_of_silently_changing_unit(
+    nlp_conn: sqlite3.Connection,
+) -> None:
+    parsed = parse_command(nlp_conn, "2 kilo doodh Ali ke khate mein likh do")
+    assert parsed.intent == "credit_sale"
+    assert not parsed.is_ready
+    assert "Doodh litre mein hota hai, 2 litre likhun?" in parsed.questions
+    # The spoken unit and quantity are left untouched (no silent change).
+    assert parsed.items[0].unit == "kg"
+    assert parsed.items[0].quantity == Decimal("2")
+
+
+def test_seer_is_never_auto_converted(nlp_conn: sqlite3.Connection) -> None:
+    parsed = parse_command(nlp_conn, "2 seer chawal Ali ke khate mein likh do")
+    assert parsed.intent == "credit_sale"
+    assert not parsed.is_ready
+    assert "Chawal kg mein hota hai, 2 kg likhun?" in parsed.questions
+    assert parsed.items[0].unit == "seer"
+    assert parsed.items[0].quantity == Decimal("2")
+    with pytest.raises(ValidationError):
+        proposal_from_parsed(nlp_conn, ProposalStore(), parsed)
+
+
+def test_gram_to_kg_and_ml_to_litre_convert_safely_with_decimal(
+    nlp_conn: sqlite3.Connection,
+) -> None:
+    gram = parse_command(nlp_conn, "500 gram chini cash")
+    assert gram.intent == "cash_sale"
+    assert gram.is_ready
+    assert gram.items[0].unit == "kg"
+    assert gram.items[0].quantity == Decimal("0.5")
+    assert proposal_from_parsed(nlp_conn, ProposalStore(), gram).total_amount == 80  # 0.5 * 160
+
+    ml = parse_command(nlp_conn, "250 ml doodh cash")
+    assert ml.intent == "cash_sale"
+    assert ml.is_ready
+    assert ml.items[0].unit == "litre"
+    assert ml.items[0].quantity == Decimal("0.25")
+    assert proposal_from_parsed(nlp_conn, ProposalStore(), ml).total_amount == 65  # 0.25 * 260
+
+    # Reverse direction: 2 litre when catalogue unit is ml is not in the fixture, so check kg->gram helper path
+    # indirectly through the safe-conversion table.
+    from bva.nlp.parser import _SAFE_UNIT_CONVERSIONS
+
+    assert _SAFE_UNIT_CONVERSIONS[("litre", "ml")] == (1000, 1)
+    assert _SAFE_UNIT_CONVERSIONS[("kg", "gram")] == (1000, 1)
+    assert ("seer", "kg") not in _SAFE_UNIT_CONVERSIONS
+
+
+def test_missing_quantity_question_never_prints_none(
+    nlp_conn: sqlite3.Connection,
+) -> None:
+    with_unit = parse_command(nlp_conn, "Ali ke khate mein kilo doodh likh do")
+    assert not with_unit.is_ready
+    assert "quantity" in with_unit.missing_slots
+    assert "Doodh litre mein hota hai, kitne litre likhun?" in with_unit.questions
+    assert "None" not in _question_text(with_unit)
+
+    no_unit = parse_command(nlp_conn, "Ali ke khate mein doodh likh do")
+    assert not no_unit.is_ready
+    assert "quantity" in no_unit.missing_slots
+    assert "None" not in _question_text(no_unit)
+
+
+def test_payment_type_cues_decide_directly(nlp_conn: sqlite3.Connection) -> None:
+    cash = parse_command(nlp_conn, "Ali ko 2 kilo chawal cash dena")
+    assert cash.intent == "cash_sale"
+    assert cash.is_ready
+
+    credit = parse_command(nlp_conn, "Ali ko 2 kilo chawal udhaar do")
+    assert credit.intent == "credit_sale"
+    assert credit.is_ready
+
+    # Walk-in sale (no customer named) keeps the cash behaviour.
+    walk_in = parse_command(nlp_conn, "2 kilo chawal dena")
+    assert walk_in.intent == "cash_sale"
+    assert walk_in.is_ready
+
+
+def test_decide_payment_type_shared_function() -> None:
+    assert decide_payment_type("2 kg chawal ali ke khate mein likh do", True) == "credit"
+    assert decide_payment_type("2 kg chawal udhaar", False) == "credit"
+    assert decide_payment_type("2 kg chawal cash", True) == "cash"
+    assert decide_payment_type("2 kg chawal naqad", False) == "cash"
+    assert decide_payment_type("ali ko 2 kg chawal dena", True) is None
+    assert decide_payment_type("2 kg chawal dena", False) == "cash"
+    # Contradictory cues are never guessed.
+    assert decide_payment_type("2 kg chawal cash udhaar", True) is None
+    assert decide_payment_type("2 kg chawal cash udhaar", False) is None
+
+
+def test_sale_state_is_never_a_write_intent_and_cannot_make_a_proposal(
+    nlp_conn: sqlite3.Connection,
+) -> None:
+    assert "sale" not in WRITE_INTENTS
+    parsed = parse_command(nlp_conn, "Ali ko 2 kilo chawal dena")
+    assert parsed.intent == "sale"
+    tx_before = nlp_conn.execute("SELECT COUNT(*) FROM transactions;").fetchone()[0]
+    with pytest.raises(ValidationError, match="Cash hai ya udhaar"):
+        proposal_from_parsed(nlp_conn, ProposalStore(), parsed)
+    assert nlp_conn.execute("SELECT COUNT(*) FROM transactions;").fetchone()[0] == tx_before
+
+    # A bare follow-up answer is stateless: it does not complete the pending sale.
+    follow_up = parse_command(nlp_conn, "cash")
+    assert not follow_up.is_ready
+    assert follow_up.intent != "sale" or "payment_type" in follow_up.missing_slots
+
+    # Re-submitting the original phrase with the answer appended does.
+    combined = parse_command(nlp_conn, "Ali ko 2 kilo chawal dena cash")
+    assert combined.intent == "cash_sale"
+    assert combined.is_ready
 

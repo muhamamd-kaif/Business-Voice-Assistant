@@ -94,6 +94,8 @@ def run_repl(db_path: Path) -> None:
                             f"  - {line.item_name}: {line.quantity} {line.unit} "
                             f"x Rs {line.unit_price} = Rs {line.line_total}"
                         )
+            elif parsed.intent == "sale":
+                print("Proposal     : waiting for payment_type (Cash hai ya udhaar?)")
             elif parsed.intent in WRITE_INTENTS:
                 print("Proposal     : waiting for missing/ambiguous slots")
             elif parsed.understood:
