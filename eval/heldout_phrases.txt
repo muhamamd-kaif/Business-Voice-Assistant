@@ -1,0 +1,20 @@
+Raza ko 3 kilo chini udhaar de di | credit_sale | Raza | chini:3 kg | - | yes
+Raza se 300 mil gaye | payment_received | Raza | - | 300 | yes
+Ali ne 150 wapas kiye | payment_received | Ali | - | 150 | yes
+Bilal ka udhaar kitna hai | balance_query | Bilal | - | - | yes
+Usman ka hisaab kya bana | balance_query | Usman | - | - | yes
+anday ka stock kitna hai | stock_query | - | anday | - | yes
+doodh kitna bacha hai | stock_query | - | doodh | - | yes
+aaj ki total sale batao | daily_summary | - | - | - | yes
+Ali ko 1 dozen anday udhaar likh do | credit_sale | Ali | anday:1 dozen | - | yes
+Usman ko 2 kilo chawal cash bech diye | cash_sale | Usman | chawal:2 kg | - | yes
+500 rupay cash mile Bilal se | payment_received | Bilal | - | 500 | yes
+pichla kaam cancel karo | undo_last | - | - | - | yes
+1 kilo chini Ali ke khate mein likh do | credit_sale | Ali | chini:1 kg | - | yes
+Bilal ko 2 kilo chawal dena | sale | Bilal | chawal:2 kg | - | no
+Ali ke khate mein 500 gram chini aur 2 dozen anday likh do | credit_sale | Ali | chini:0.5 kg; anday:2 dozen | - | yes
+Mujhe pata karna hai Usman ka balance | balance_query | Usman | - | - | yes
+mausam kaisa hai | unknown | - | - | - | no
+Raza ne 1 kilo chawal cash liye | cash_sale | Raza | chawal:1 kg | - | yes
+Bilal ke khate mein 2 litre doodh likh do | credit_sale | Bilal | doodh:2 litre | - | yes
+Ali ko 2 litre doodh udhaar do aur 1 kilo chini bhi | credit_sale | Ali | doodh:2 litre; chini:1 kg | - | yes
