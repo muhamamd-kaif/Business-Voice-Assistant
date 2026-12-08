@@ -357,15 +357,12 @@ def _tool_call_to_parsed(
         decided = decide_payment_type(norm, customer_present=customer_present)
 
         intent: IntentName
-        if call.name == "record_credit_sale":
-            intent = "sale" if decided == "cash" else "credit_sale"
-        else:
-            if customer_present and decided is None:
-                intent = "sale"
-            elif decided == "credit":
-                intent = "sale"
-            else:
-                intent = "cash_sale"
+        if decided is None:
+            intent = "sale"
+        elif decided == "credit":
+            intent = "credit_sale" if call.name == "record_credit_sale" else "sale"
+        else:  # decided == "cash"
+            intent = "cash_sale" if call.name == "record_cash_sale" else "sale"
 
         resolved_slots, item_missing, item_questions = _resolve_item_slots(
             conn,

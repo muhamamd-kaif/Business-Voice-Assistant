@@ -169,28 +169,30 @@ def test_agent_enforces_unit_mismatch_and_payment_type_and_missing_slot_checks(
     assert any("litre" in q.lower() for q in unit_res.parsed.questions)
 
     # 2. Ambiguous payment type with named customer -> asks "Cash hai ya udhaar?"
-    pay_fake = FakeLLMClient(
-        default_tool_completion=ToolCompletion(
-            tool_calls=(
-                ToolCall(
-                    name="record_cash_sale",
-                    arguments={
-                        "customer_name": "Ali",
-                        "items": [{"name": "chawal", "quantity": 2, "unit": "kilo"}],
-                    },
-                ),
+    #    regardless of whether LLM picked record_cash_sale or record_credit_sale
+    for chosen_tool in ("record_cash_sale", "record_credit_sale"):
+        pay_fake = FakeLLMClient(
+            default_tool_completion=ToolCompletion(
+                tool_calls=(
+                    ToolCall(
+                        name=chosen_tool,
+                        arguments={
+                            "customer_name": "Ali",
+                            "items": [{"name": "chawal", "quantity": 2, "unit": "kilo"}],
+                        },
+                    ),
+                )
             )
         )
-    )
-    pay_res = run_agent(
-        agent_conn,
-        "Ali ko 2 kilo chawal dena",
-        llm_client=pay_fake,
-        store=store,
-    )
-    assert pay_res.parsed.intent == "sale"
-    assert pay_res.proposal is None
-    assert PAYMENT_TYPE_QUESTION in pay_res.parsed.questions
+        pay_res = run_agent(
+            agent_conn,
+            "Ali ko 2 kilo chawal dena",
+            llm_client=pay_fake,
+            store=store,
+        )
+        assert pay_res.parsed.intent == "sale"
+        assert pay_res.proposal is None
+        assert PAYMENT_TYPE_QUESTION in pay_res.parsed.questions
 
     # 3. Missing required slot (customer_name missing on credit sale)
     missing_fake = FakeLLMClient(
