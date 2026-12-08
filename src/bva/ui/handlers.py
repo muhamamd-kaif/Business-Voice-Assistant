@@ -8,8 +8,15 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
 
+from bva.agent import run_agent
 from bva.asr import MAX_AUDIO_BYTES, Transcriber, build_shop_glossary
 from bva.llm import LLMClient, parse_command_hybrid
+from bva.mcp_server.tools import (
+    UndoProposal,
+    UndoProposalStore,
+    cancel_undo_proposal,
+    confirm_undo_proposal,
+)
 from bva.nlp.parser import WRITE_INTENTS, ParsedCommand, proposal_from_parsed
 from bva.services import (
     ConfirmProposalResult,
@@ -46,8 +53,10 @@ class ProcessUIResult:
     parsed: ParsedCommand
     source: Literal["rules", "llm"]
     proposal: Proposal | None = None
+    undo_proposal: UndoProposal | None = None
     answer: str | None = None
     error: str | None = None
+    used_fallback: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,6 +235,53 @@ def process_command(
         return ProcessUIResult(parsed=parsed, source=source, answer=answer)
 
     return ProcessUIResult(parsed=parsed, source=source)
+
+
+def process_command_agent(
+    conn: sqlite3.Connection,
+    store: ProposalStore,
+    undo_store: UndoProposalStore,
+    text: str,
+    *,
+    llm_client: LLMClient | None = None,
+) -> ProcessUIResult:
+    """Run the tool-calling agent (with rules fallback) and map to ProcessUIResult."""
+    res = run_agent(
+        conn,
+        text,
+        llm_client=llm_client,
+        store=store,
+        undo_store=undo_store,
+    )
+    return ProcessUIResult(
+        parsed=res.parsed,
+        source=res.parsed.source,
+        proposal=res.proposal,
+        undo_proposal=res.undo_proposal,
+        answer=res.answer,
+        error=res.error,
+        used_fallback=res.used_fallback,
+    )
+
+
+def confirm_ui_undo(
+    conn: sqlite3.Connection, undo_store: UndoProposalStore, proposal_id: str
+) -> UndoUIResult:
+    """Confirm a pending UndoProposal and execute undo_last_transaction."""
+    try:
+        res = confirm_undo_proposal(conn, undo_store, proposal_id)
+    except LedgerError as exc:
+        return UndoUIResult(ok=False, error=str(exc))
+    return UndoUIResult(ok=True, result=res)
+
+
+def cancel_ui_undo(undo_store: UndoProposalStore, proposal_id: str) -> UndoUIResult:
+    """Cancel a pending UndoProposal without modifying the ledger."""
+    try:
+        cancel_undo_proposal(undo_store, proposal_id)
+    except LedgerError as exc:
+        return UndoUIResult(ok=False, error=str(exc))
+    return UndoUIResult(ok=True)
 
 
 def confirm_ui_proposal(

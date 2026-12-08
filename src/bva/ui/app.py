@@ -11,32 +11,46 @@ import streamlit as st
 from bva.asr import ASRError, GroqWhisperTranscriber, Transcriber
 from bva.db import connect, init_db
 from bva.llm import GroqLLMClient, LLMClient, LLMError
+from bva.mcp_server.tools import (
+    SHARED_PROPOSAL_STORE,
+    SHARED_UNDO_STORE,
+    UndoProposalStore,
+)
 from bva.services import ProposalStore
 from bva.ui.handlers import (
     ProcessUIResult,
     build_followup_phrase,
     cancel_ui_proposal,
+    cancel_ui_undo,
     confirm_ui_proposal,
+    confirm_ui_undo,
     execute_undo,
     get_balances_view,
     get_stock_view,
     process_command,
+    process_command_agent,
     transcribe_audio,
 )
 
 
 def _get_store() -> ProposalStore:
-    if "bva_proposal_store" not in st.session_state:
-        st.session_state["bva_proposal_store"] = ProposalStore()
-    return st.session_state["bva_proposal_store"]
+    return SHARED_PROPOSAL_STORE
+
+
+def _get_undo_store() -> UndoProposalStore:
+    return SHARED_UNDO_STORE
 
 
 def _get_llm_client() -> LLMClient | None:
     if "bva_llm_client" not in st.session_state:
         try:
             st.session_state["bva_llm_client"] = GroqLLMClient()
-        except LLMError:
+            st.session_state["bva_llm_warning"] = None
+        except LLMError as exc:
             st.session_state["bva_llm_client"] = None
+            st.session_state["bva_llm_warning"] = (
+                f"LLM unavailable ({exc}); falling back to rules-only parsing."
+            )
     return st.session_state["bva_llm_client"]
 
 
@@ -49,6 +63,19 @@ def _get_transcriber() -> Transcriber | None:
     return st.session_state["bva_transcriber"]
 
 
+def _run_selected_parser(conn, text: str) -> ProcessUIResult:
+    mode = st.session_state.get("bva_parser_mode", "Agent (LLM)")
+    if mode == "Rules only":
+        return process_command(conn, _get_store(), text, llm_client=None)
+    return process_command_agent(
+        conn,
+        _get_store(),
+        _get_undo_store(),
+        text,
+        llm_client=_get_llm_client(),
+    )
+
+
 def _on_resubmit_with_answer(original_text: str, db_path: Path) -> None:
     """Callback run before widgets instantiate: combine phrase, clear answer, re-process."""
     answer = st.session_state.get("bva_followup_answer", "")
@@ -57,22 +84,18 @@ def _on_resubmit_with_answer(original_text: str, db_path: Path) -> None:
     st.session_state["bva_followup_answer"] = ""
     with closing(connect(db_path)) as cb_conn:
         init_db(cb_conn)
-        st.session_state["bva_last_result"] = process_command(
-            cb_conn,
-            _get_store(),
-            combined,
-            llm_client=_get_llm_client(),
-        )
+        st.session_state["bva_last_result"] = _run_selected_parser(cb_conn, combined)
 
 
 def _render_process_result(
     conn, store: ProposalStore, res: ProcessUIResult, db_path: Path
 ) -> None:
     parsed = res.parsed
-    col1, col2, col3 = st.columns(3)
+    col1, col2, col3, col4 = st.columns(4)
     col1.metric("Intent", parsed.intent)
     col2.metric("Source", res.source)
-    col3.metric("Amount", f"Rs {parsed.amount}" if parsed.amount is not None else "-")
+    col3.metric("Fallback", "Yes" if res.used_fallback else "No")
+    col4.metric("Amount", f"Rs {parsed.amount}" if parsed.amount is not None else "-")
 
     if parsed.customer_name:
         resolved_name = (
@@ -159,11 +182,58 @@ def _render_process_result(
                 )
             st.rerun()
 
+    if res.undo_proposal is not None and res.undo_proposal.status == "pending":
+        undo_prop = res.undo_proposal
+        st.subheader("Undo Preview — Sahi hai?")
+        st.write("Reverse the last non-reversed transaction via an append-only reversal.")
+        u_confirm, u_cancel = st.columns(2)
+        if u_confirm.button("Haan, confirm undo", type="primary", key="bva_agent_undo_confirm_btn"):
+            outcome = confirm_ui_undo(conn, _get_undo_store(), undo_prop.proposal_id)
+            if outcome.ok and outcome.result is not None:
+                st.session_state["bva_action_message"] = (
+                    "success",
+                    f"Reversed via transaction #{outcome.result.transaction.id}.",
+                )
+                st.session_state["bva_last_result"] = None
+            else:
+                st.session_state["bva_action_message"] = (
+                    "error",
+                    outcome.error or "Undo failed.",
+                )
+            st.rerun()
+
+        if u_cancel.button("Cancel", key="bva_agent_undo_cancel_btn"):
+            outcome = cancel_ui_undo(_get_undo_store(), undo_prop.proposal_id)
+            if outcome.ok:
+                st.session_state["bva_action_message"] = (
+                    "info",
+                    "Undo cancelled. Ledger unchanged.",
+                )
+                st.session_state["bva_last_result"] = None
+            else:
+                st.session_state["bva_action_message"] = (
+                    "error",
+                    outcome.error or "Cancel failed.",
+                )
+            st.rerun()
+
 
 def render_app(db_path: Path | None = None) -> None:
     """Render the Streamlit BVA shopkeeper interface."""
     st.set_page_config(page_title="Business Voice Assistant", layout="centered")
     st.title("Business Voice Assistant (Kirana Ledger)")
+
+    parser_mode = st.sidebar.radio(
+        "Parser Mode",
+        options=("Agent (LLM)", "Rules only"),
+        index=0,
+        key="bva_parser_mode",
+    )
+    if parser_mode == "Agent (LLM)":
+        _get_llm_client()
+        llm_warning = st.session_state.get("bva_llm_warning")
+        if llm_warning:
+            st.sidebar.warning(llm_warning)
 
     resolved_db = db_path or Path(os.environ.get("BVA_DB_PATH", "bva.db"))
     store = _get_store()
@@ -208,11 +278,8 @@ def render_app(db_path: Path | None = None) -> None:
                 placeholder="e.g. do kilo chawal Ali ke khate mein likh do",
             )
             if st.button("Process", type="primary", key="bva_process_btn"):
-                st.session_state["bva_last_result"] = process_command(
-                    conn,
-                    store,
-                    cmd_text,
-                    llm_client=_get_llm_client(),
+                st.session_state["bva_last_result"] = _run_selected_parser(
+                    conn, cmd_text
                 )
 
             last_result = st.session_state.get("bva_last_result")

@@ -7,16 +7,25 @@ from decimal import Decimal
 
 import pytest
 
-from bva.llm import FakeLLMClient, parse_command_hybrid
+from bva.llm import FakeLLMClient, ToolCall, ToolCompletion, parse_command_hybrid
+from bva.mcp_server.tools import (
+    SHARED_PROPOSAL_STORE,
+    SHARED_UNDO_STORE,
+    UndoProposalStore,
+)
+from bva.nlp.parser import PAYMENT_TYPE_QUESTION
 from bva.services import ProposalStore, add_customer, add_item
 from bva.ui.handlers import (
     build_followup_phrase,
     cancel_ui_proposal,
+    cancel_ui_undo,
     confirm_ui_proposal,
+    confirm_ui_undo,
     execute_undo,
     get_balances_view,
     get_stock_view,
     process_command,
+    process_command_agent,
 )
 
 
@@ -171,3 +180,170 @@ def test_execute_undo_returns_clear_error_when_empty_and_reverses_when_present(
     assert undo_res.result is not None
     assert undo_res.result.transaction.type == "reversal"
     assert get_balances_view(ui_conn, "Ali")[0].balance == 0
+
+
+def test_process_command_agent_sale_preview_and_ledger_count_only_increases_on_confirm(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    fake = FakeLLMClient(
+        default_tool_completion=ToolCompletion(
+            tool_calls=(
+                ToolCall(
+                    name="record_credit_sale",
+                    arguments={
+                        "customer_name": "Ali",
+                        "items": [{"name": "chawal", "quantity": 2, "unit": "kilo"}],
+                    },
+                ),
+            )
+        )
+    )
+    tx_before = ui_conn.execute("SELECT COUNT(*) FROM transactions;").fetchone()[0]
+
+    res = process_command_agent(
+        ui_conn,
+        SHARED_PROPOSAL_STORE,
+        SHARED_UNDO_STORE,
+        "Ali ko 2 kilo chawal udhaar do",
+        llm_client=fake,
+    )
+    assert res.source == "llm"
+    assert res.used_fallback is False
+    assert res.proposal is not None
+    assert res.proposal.total_amount == 560
+    # Ledger row count must remain unchanged before confirm
+    assert ui_conn.execute("SELECT COUNT(*) FROM transactions;").fetchone()[0] == tx_before
+
+    confirmed = confirm_ui_proposal(
+        ui_conn, SHARED_PROPOSAL_STORE, res.proposal.proposal_id
+    )
+    assert confirmed.ok is True
+    assert (
+        ui_conn.execute("SELECT COUNT(*) FROM transactions;").fetchone()[0]
+        == tx_before + 1
+    )
+
+
+def test_process_command_agent_payment_type_question_and_followup(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    store = ProposalStore()
+    undo_store = UndoProposalStore()
+    fake = FakeLLMClient(
+        tool_responses={
+            "Ali ko 2 kilo chawal dena cash": ToolCompletion(
+                tool_calls=(
+                    ToolCall(
+                        name="record_cash_sale",
+                        arguments={
+                            "customer_name": "Ali",
+                            "items": [{"name": "chawal", "quantity": 2, "unit": "kilo"}],
+                        },
+                    ),
+                )
+            ),
+            "Ali ko 2 kilo chawal dena": ToolCompletion(
+                tool_calls=(
+                    ToolCall(
+                        name="record_credit_sale",
+                        arguments={
+                            "customer_name": "Ali",
+                            "items": [{"name": "chawal", "quantity": 2, "unit": "kilo"}],
+                        },
+                    ),
+                )
+            ),
+        }
+    )
+
+    ambig = process_command_agent(
+        ui_conn,
+        store,
+        undo_store,
+        "Ali ko 2 kilo chawal dena",
+        llm_client=fake,
+    )
+    assert ambig.proposal is None
+    assert PAYMENT_TYPE_QUESTION in ambig.parsed.questions
+
+    followup = build_followup_phrase("Ali ko 2 kilo chawal dena", "cash")
+    resolved = process_command_agent(
+        ui_conn, store, undo_store, followup, llm_client=fake
+    )
+    assert resolved.parsed.intent == "cash_sale"
+    assert resolved.proposal is not None
+    assert resolved.proposal.total_amount == 560
+
+    # Rules-only toggle path still works with llm_client=None
+    rules_only = process_command(
+        ui_conn, store, "Ali ke khate mein 2 kilo chawal likh do", llm_client=None
+    )
+    assert rules_only.source == "rules"
+    assert rules_only.proposal is not None
+
+
+def test_process_command_agent_undo_flow_and_expired_or_finalized_errors(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    store = ProposalStore()
+    undo_store = UndoProposalStore()
+
+    # Commit one sale first
+    sale_res = process_command(
+        ui_conn, store, "Ali ke khate mein 2 kilo chawal likh do"
+    )
+    assert sale_res.proposal is not None
+    confirm_ui_proposal(ui_conn, store, sale_res.proposal.proposal_id)
+    assert get_balances_view(ui_conn, "Ali")[0].balance == 560
+
+    undo_fake = FakeLLMClient(
+        default_tool_completion=ToolCompletion(
+            tool_calls=(ToolCall(name="undo_last", arguments={}),)
+        )
+    )
+    agent_undo = process_command_agent(
+        ui_conn, store, undo_store, "undo", llm_client=undo_fake
+    )
+    assert agent_undo.undo_proposal is not None
+    assert agent_undo.undo_proposal.status == "pending"
+    # Not reversed before explicit confirm
+    assert get_balances_view(ui_conn, "Ali")[0].balance == 560
+
+    # Confirm reverses and marks proposal confirmed; re-confirming returns ok=False
+    confirmed = confirm_ui_undo(
+        ui_conn, undo_store, agent_undo.undo_proposal.proposal_id
+    )
+    assert confirmed.ok is True
+    assert get_balances_view(ui_conn, "Ali")[0].balance == 0
+
+    already_confirmed = confirm_ui_undo(
+        ui_conn, undo_store, agent_undo.undo_proposal.proposal_id
+    )
+    assert already_confirmed.ok is False
+    assert already_confirmed.error is not None
+
+    # Cancelled undo proposal cannot be confirmed
+    agent_undo2 = process_command_agent(
+        ui_conn, store, undo_store, "undo", llm_client=undo_fake
+    )
+    assert agent_undo2.undo_proposal is not None
+    cancelled = cancel_ui_undo(undo_store, agent_undo2.undo_proposal.proposal_id)
+    assert cancelled.ok is True
+    after_cancel = confirm_ui_undo(
+        ui_conn, undo_store, agent_undo2.undo_proposal.proposal_id
+    )
+    assert after_cancel.ok is False
+    assert after_cancel.error is not None
+
+    # Expired undo proposal returns UndoUIResult(ok=False, error=...)
+    expired_store = UndoProposalStore(ttl_seconds=-1)
+    expired_res = process_command_agent(
+        ui_conn, store, expired_store, "undo", llm_client=undo_fake
+    )
+    assert expired_res.undo_proposal is not None
+    expired_confirm = confirm_ui_undo(
+        ui_conn, expired_store, expired_res.undo_proposal.proposal_id
+    )
+    assert expired_confirm.ok is False
+    assert expired_confirm.error is not None
+    assert "expired" in expired_confirm.error.lower()
