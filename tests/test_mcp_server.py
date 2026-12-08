@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from bva.mcp_server.server import create_mcp_server
 from bva.mcp_server.tools import (
     SHARED_PROPOSAL_STORE,
     SHARED_UNDO_STORE,
@@ -216,3 +217,20 @@ def test_read_tools_and_shared_store_identity(mcp_conn: sqlite3.Connection) -> N
 
     with pytest.raises(ValidationError):
         record_payment(mcp_conn, SHARED_PROPOSAL_STORE, customer_id=1, amount=10.5)  # type: ignore[arg-type]
+
+
+def test_fastmcp_server_registers_all_10_tools(tmp_path: Path) -> None:
+    mcp = create_mcp_server(db_path=tmp_path / "mcp_test.db")
+    registered = set(mcp._tool_manager._tools.keys())
+    assert registered == {
+        "record_credit_sale",
+        "record_cash_sale",
+        "record_payment",
+        "record_stock_purchase",
+        "get_balance",
+        "get_stock",
+        "get_daily_summary",
+        "undo_last",
+        "find_customer",
+        "find_item",
+    }

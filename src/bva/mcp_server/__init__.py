@@ -1,5 +1,6 @@
 """Phase 4a MCP server tools over the existing service layer."""
 
+from bva.mcp_server.server import create_mcp_server
 from bva.mcp_server.tools import (
     SHARED_PROPOSAL_STORE,
     SHARED_UNDO_STORE,
@@ -28,6 +29,7 @@ __all__ = [
     "UndoProposalStore",
     "cancel_undo_proposal",
     "confirm_undo_proposal",
+    "create_mcp_server",
     "find_customer",
     "find_item",
     "get_balance",
