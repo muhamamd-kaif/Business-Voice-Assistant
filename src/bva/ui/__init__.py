@@ -6,6 +6,7 @@ from bva.ui.handlers import (
     CustomerBalanceRow,
     ProcessUIResult,
     StockItemRow,
+    TranscribeUIResult,
     UndoUIResult,
     build_followup_phrase,
     cancel_ui_proposal,
@@ -14,6 +15,7 @@ from bva.ui.handlers import (
     get_balances_view,
     get_stock_view,
     process_command,
+    transcribe_audio,
 )
 
 __all__ = [
@@ -22,6 +24,7 @@ __all__ = [
     "CustomerBalanceRow",
     "ProcessUIResult",
     "StockItemRow",
+    "TranscribeUIResult",
     "UndoUIResult",
     "build_followup_phrase",
     "cancel_ui_proposal",
@@ -30,4 +33,5 @@ __all__ = [
     "get_balances_view",
     "get_stock_view",
     "process_command",
+    "transcribe_audio",
 ]

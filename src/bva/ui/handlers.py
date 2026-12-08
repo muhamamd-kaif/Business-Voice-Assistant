@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
 
+from bva.asr import MAX_AUDIO_BYTES, Transcriber, build_shop_glossary
 from bva.llm import LLMClient, parse_command_hybrid
 from bva.nlp.parser import WRITE_INTENTS, ParsedCommand, proposal_from_parsed
 from bva.services import (
@@ -27,6 +28,15 @@ from bva.services import (
     search_items,
     undo_last_transaction,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class TranscribeUIResult:
+    """Outcome of transcribing a shopkeeper voice recording."""
+
+    ok: bool
+    transcript: str = ""
+    error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +164,43 @@ def _format_readonly_answer(
         )
 
     return None
+
+
+def transcribe_audio(
+    conn: sqlite3.Connection,
+    audio_bytes: bytes,
+    transcriber: Transcriber | None,
+    *,
+    filename: str = "audio.wav",
+) -> TranscribeUIResult:
+    """Validate audio bytes, build DB glossary, and transcribe without crashing."""
+    if not audio_bytes:
+        return TranscribeUIResult(ok=False, error="Audio recording is empty.")
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        return TranscribeUIResult(
+            ok=False,
+            error=f"Audio file exceeds {MAX_AUDIO_BYTES // (1024 * 1024)} MB limit.",
+        )
+    if transcriber is None:
+        return TranscribeUIResult(
+            ok=False,
+            error="Speech transcriber is not configured (missing GROQ_API_KEY).",
+        )
+
+    glossary = build_shop_glossary(conn)
+    try:
+        text = transcriber.transcribe(
+            audio_bytes,
+            filename=filename,
+            prompt=glossary or None,
+        )
+    except Exception as exc:
+        return TranscribeUIResult(ok=False, error=str(exc))
+
+    cleaned = text.strip()
+    if not cleaned:
+        return TranscribeUIResult(ok=False, error="No speech detected in audio.")
+    return TranscribeUIResult(ok=True, transcript=cleaned)
 
 
 def process_command(
