@@ -8,9 +8,23 @@ from typing import Any
 from dotenv import load_dotenv
 from groq import Groq
 
-from bva.asr.transcriber import MAX_AUDIO_BYTES, ASRError
+from bva.asr.transcriber import MAX_AUDIO_BYTES, MAX_GLOSSARY_CHARS, ASRError
 
 DEFAULT_WHISPER_MODEL = "whisper-large-v3-turbo"
+ROMAN_URDU_PROMPT_SEED = (
+    "Ali ko 2 kilo chawal udhaar do. Bilal ne 300 rupay diye. Usman ke khate mein anday likh do."
+)
+
+
+def _build_whisper_prompt(glossary: str | None) -> str:
+    """Combine the Roman-Urdu script seed with the shop glossary within MAX_GLOSSARY_CHARS."""
+    seed = ROMAN_URDU_PROMPT_SEED
+    if not glossary or not glossary.strip():
+        return seed[:MAX_GLOSSARY_CHARS]
+    combined = f"{seed} {glossary.strip()}"
+    if len(combined) <= MAX_GLOSSARY_CHARS:
+        return combined
+    return combined[:MAX_GLOSSARY_CHARS].rstrip(" ,")
 
 
 class GroqWhisperTranscriber:
@@ -65,9 +79,8 @@ class GroqWhisperTranscriber:
         kwargs: dict[str, Any] = {
             "model": self.model,
             "file": (filename, audio_bytes),
+            "prompt": _build_whisper_prompt(prompt),
         }
-        if prompt:
-            kwargs["prompt"] = prompt
         if self.language is not None:
             kwargs["language"] = self.language
 

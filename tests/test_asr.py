@@ -17,6 +17,7 @@ from bva.asr import (
     Transcriber,
     build_shop_glossary,
 )
+from bva.asr.groq_whisper import ROMAN_URDU_PROMPT_SEED
 from bva.services import ProposalStore, add_customer, add_item
 from bva.ui.handlers import process_command, transcribe_audio
 
@@ -165,19 +166,30 @@ def test_groq_whisper_passes_language_model_and_prompt_to_client(
     assert out == "2 kilo chawal"
     assert recorded_kwargs["model"] == DEFAULT_WHISPER_MODEL
     assert recorded_kwargs["language"] == "ur"
-    assert recorded_kwargs["prompt"] == "chawal, Ali"
+    assert ROMAN_URDU_PROMPT_SEED in recorded_kwargs["prompt"]
+    assert "chawal, Ali" in recorded_kwargs["prompt"]
+    assert len(recorded_kwargs["prompt"]) <= MAX_GLOSSARY_CHARS
     assert recorded_kwargs["file"] == ("voice.wav", b"wavbytes")
 
-    # Explicit language argument overrides env var; unset omits language
-    recorded_kwargs.clear()
-    monkeypatch.delenv("GROQ_WHISPER_LANGUAGE", raising=False)
-    auto_transcriber = GroqWhisperTranscriber(client=fake_sdk, load_env=False)
-    auto_transcriber.transcribe(b"wavbytes")
-    assert "language" not in recorded_kwargs
+    # Empty or unset GROQ_WHISPER_LANGUAGE omits language (auto-detect) and still sends seed
+    for empty_val in (None, "", "   "):
+        recorded_kwargs.clear()
+        if empty_val is None:
+            monkeypatch.delenv("GROQ_WHISPER_LANGUAGE", raising=False)
+        else:
+            monkeypatch.setenv("GROQ_WHISPER_LANGUAGE", empty_val)
+        auto_transcriber = GroqWhisperTranscriber(client=fake_sdk, load_env=False)
+        auto_transcriber.transcribe(b"wavbytes")
+        assert "language" not in recorded_kwargs
+        assert recorded_kwargs["prompt"] == ROMAN_URDU_PROMPT_SEED
 
+    # Long glossary + seed stays within MAX_GLOSSARY_CHARS (200)
     recorded_kwargs.clear()
-    en_transcriber = GroqWhisperTranscriber(
+    long_glossary = ", ".join(f"item_{i:02d}" for i in range(40))
+    auto_transcriber = GroqWhisperTranscriber(
         client=fake_sdk, language="en", load_env=False
     )
-    en_transcriber.transcribe(b"wavbytes")
+    auto_transcriber.transcribe(b"wavbytes", prompt=long_glossary)
     assert recorded_kwargs["language"] == "en"
+    assert ROMAN_URDU_PROMPT_SEED in recorded_kwargs["prompt"]
+    assert len(recorded_kwargs["prompt"]) <= MAX_GLOSSARY_CHARS

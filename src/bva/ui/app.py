@@ -49,40 +49,6 @@ def _get_transcriber() -> Transcriber | None:
     return st.session_state["bva_transcriber"]
 
 
-def _on_transcribe_audio(db_path: Path) -> None:
-    """Callback run before widgets instantiate: transcribe recorded audio into command box."""
-    audio_file = st.session_state.get("bva_audio_input")
-    if audio_file is None:
-        st.session_state["bva_action_message"] = (
-            "warning",
-            "Please record audio first.",
-        )
-        return
-
-    audio_bytes = audio_file.getvalue()
-    filename = getattr(audio_file, "name", "recording.wav") or "recording.wav"
-    with closing(connect(db_path)) as cb_conn:
-        init_db(cb_conn)
-        res = transcribe_audio(
-            cb_conn,
-            audio_bytes,
-            _get_transcriber(),
-            filename=filename,
-        )
-    if res.ok:
-        st.session_state["bva_command_text"] = res.transcript
-        st.session_state["bva_last_result"] = None
-        st.session_state["bva_action_message"] = (
-            "info",
-            "Transcribed. Review/edit the text below, then click Process.",
-        )
-    else:
-        st.session_state["bva_action_message"] = (
-            "error",
-            res.error or "Transcription failed.",
-        )
-
-
 def _on_resubmit_with_answer(original_text: str, db_path: Path) -> None:
     """Callback run before widgets instantiate: combine phrase, clear answer, re-process."""
     answer = st.session_state.get("bva_followup_answer", "")
@@ -215,13 +181,27 @@ def render_app(db_path: Path | None = None) -> None:
         )
 
         with tab_cmd:
-            st.audio_input("Record voice command", key="bva_audio_input")
-            st.button(
-                "Transcribe",
-                key="bva_transcribe_btn",
-                on_click=_on_transcribe_audio,
-                args=(resolved_db,),
-            )
+            audio_file = st.audio_input("Record voice command", key="bva_audio_input")
+            if st.button("Transcribe", key="bva_transcribe_btn"):
+                if audio_file is None:
+                    st.warning("Please record audio first.")
+                else:
+                    result = transcribe_audio(
+                        conn,
+                        audio_file.getvalue(),
+                        _get_transcriber(),
+                        filename=getattr(audio_file, "name", "recording.wav")
+                        or "recording.wav",
+                    )
+                    if result.ok:
+                        st.session_state["bva_command_text"] = result.transcript
+                        st.session_state["bva_last_result"] = None
+                        st.info(
+                            "Transcribed. Review/edit the text below, then click Process."
+                        )
+                    else:
+                        st.error(result.error or "Transcription failed.")
+
             cmd_text = st.text_input(
                 "Shopkeeper command (Roman-Urdu / Urdu / English)",
                 key="bva_command_text",
