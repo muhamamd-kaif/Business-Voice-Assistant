@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -42,6 +43,23 @@ LLMIntentName = Literal[
 
 class LLMError(RuntimeError):
     """Raised when an LLM provider call fails or is misconfigured."""
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """Normalized function/tool call returned by an LLM."""
+
+    name: str
+    arguments: dict[str, Any]
+    id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCompletion:
+    """Result of a tool-calling LLM completion."""
+
+    tool_calls: tuple[ToolCall, ...] = ()
+    content: str | None = None
 
 
 @runtime_checkable
