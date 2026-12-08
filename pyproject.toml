@@ -9,6 +9,7 @@ description = "Business Voice Assistant - Phase 2 ledger and FastAPI layer"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
+    "mcp>=1.2.0",
     "pydantic>=2.0.0",
     "rapidfuzz>=3.0.0",
     "streamlit>=1.39.0",
