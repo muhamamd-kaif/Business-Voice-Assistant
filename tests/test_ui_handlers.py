@@ -1443,3 +1443,58 @@ def test_stock_tab_ui_handlers_add_update_and_delete_or_archive(
     arch_res = delete_stock_item_ui(db_conn, item_id=chawal_row.item_id)
     assert arch_res.ok is True and arch_res.action == "archived"
     assert all(r.item_id != chawal_row.item_id for r in get_stock_view(db_conn))
+
+
+def test_new_customer_form_save_creates_no_row_until_confirm(
+    db_conn: sqlite3.Connection,
+) -> None:
+    ensure_default_items_seeded(db_conn)
+    store = ProposalStore()
+
+    # Step 1: Initial Process with allow_new_customer=False asks instead of creating customer
+    initial_res = process_command(
+        db_conn,
+        store,
+        "Bilal ko 1 kilo chawal udhaar",
+        llm_client=None,
+        allow_new_customer=False,
+        disambiguate_existing_customer=True,
+    )
+    assert initial_res.proposal is None
+    assert initial_res.parsed.customer_name == "bilal"
+    assert initial_res.parsed.customer_resolution is not None
+    assert initial_res.parsed.customer_resolution.match is None
+    assert db_conn.execute("SELECT COUNT(*) FROM customers;").fetchone()[0] == 0
+
+    # Step 2: Save on the new-customer form builds a pending proposal, still zero customer rows
+    save_res = process_command(
+        db_conn,
+        store,
+        "Bilal ko 1 kilo chawal udhaar",
+        llm_client=None,
+        allow_new_customer=False,
+        disambiguate_existing_customer=True,
+        create_new_customer_name="Bilal",
+        new_customer_phone="0300-5551234",
+    )
+    assert save_res.error is None
+    assert save_res.proposal is not None
+    assert save_res.proposal.status == "pending"
+    assert save_res.proposal.pending_customer_name == "Bilal"
+    assert save_res.proposal.pending_customer_phone == "0300-5551234"
+    assert db_conn.execute("SELECT COUNT(*) FROM customers;").fetchone()[0] == 0
+
+    # Step 3: Customer row is created only inside confirm_proposal
+    confirm_res = confirm_ui_proposal(db_conn, store, save_res.proposal.proposal_id)
+    assert confirm_res.ok is True
+    assert confirm_res.result is not None
+    rows = db_conn.execute(
+        "SELECT id, name, phone FROM customers ORDER BY id ASC;"
+    ).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["name"] == "Bilal"
+    assert rows[0]["phone"] == "0300-5551234"
+    balances = get_balances_view(db_conn)
+    assert len(balances) == 1
+    assert balances[0].customer_id == rows[0]["id"]
+    assert balances[0].balance == 280

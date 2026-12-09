@@ -93,6 +93,7 @@ def _run_selected_parser(
     conn,
     text: str,
     *,
+    allow_new_customer: bool = False,
     selected_customer_id: int | None = None,
     create_new_customer_name: str | None = None,
     new_customer_phone: str | None = None,
@@ -104,7 +105,7 @@ def _run_selected_parser(
             _get_store(),
             text,
             llm_client=None,
-            allow_new_customer=True,
+            allow_new_customer=allow_new_customer,
             disambiguate_existing_customer=True,
             selected_customer_id=selected_customer_id,
             create_new_customer_name=create_new_customer_name,
@@ -116,7 +117,7 @@ def _run_selected_parser(
         _get_undo_store(),
         text,
         llm_client=_get_llm_client(),
-        allow_new_customer=True,
+        allow_new_customer=allow_new_customer,
         disambiguate_existing_customer=True,
         selected_customer_id=selected_customer_id,
         create_new_customer_name=create_new_customer_name,
@@ -135,10 +136,17 @@ def _fetch_or_get_cached_rewrite(conn, original_text: str) -> RewriteResult:
     return cache[key]
 
 
+def _reset_flow_substates() -> None:
+    """Clear transient one-question-at-a-time UI form states."""
+    st.session_state["bva_new_customer_form_name"] = None
+    st.session_state["bva_sahi_naam_open"] = False
+
+
 def _on_process_command(db_path: Path) -> None:
     """Process callback: rewrite command via LLM (cached by original_text.strip()), update box, and parse."""
     raw_text = st.session_state.get("bva_command_text", "")
     st.session_state["bva_dismissed_suggestions"] = set()
+    _reset_flow_substates()
     with closing(connect(db_path)) as cb_conn:
         init_db(cb_conn)
         rewrite_res = _fetch_or_get_cached_rewrite(cb_conn, raw_text)
@@ -159,6 +167,7 @@ def _on_restore_original_text(original_text: str, db_path: Path) -> None:
     st.session_state["bva_command_text"] = original_text
     st.session_state["bva_last_rewrite"] = None
     st.session_state["bva_dismissed_suggestions"] = set()
+    _reset_flow_substates()
     with closing(connect(db_path)) as cb_conn:
         init_db(cb_conn)
         st.session_state["bva_last_result"] = _run_selected_parser(
@@ -170,18 +179,12 @@ def _reprocess_command(updated_text: str, db_path: Path) -> None:
     """Update command text box state, clear dismissed suggestions, and re-run parser."""
     st.session_state["bva_command_text"] = updated_text
     st.session_state["bva_dismissed_suggestions"] = set()
+    _reset_flow_substates()
     with closing(connect(db_path)) as cb_conn:
         init_db(cb_conn)
         st.session_state["bva_last_result"] = _run_selected_parser(
             cb_conn, updated_text
         )
-
-
-def _on_resubmit_with_answer(answer_key: str, db_path: Path) -> None:
-    """Callback run before widgets instantiate: combine current command box text + answer, re-process."""
-    answer = st.session_state.get(answer_key, "")
-    st.session_state[answer_key] = ""
-    _on_quick_answer(answer, db_path)
 
 
 def _on_quick_answer(
@@ -276,6 +279,7 @@ def _render_llm_corrections(command_text: str, db_path: Path) -> None:
 def _on_clear_last_result() -> None:
     """Clear the active clarification/preview state without writing to the ledger."""
     st.session_state["bva_last_result"] = None
+    _reset_flow_substates()
 
 
 def _format_decimal(value: Decimal) -> str:
@@ -356,192 +360,108 @@ def _render_single_suggestion(
         )
 
 
-def _render_unresolved_customer(
-    conn, parsed: ParsedCommand, db_path: Path
-) -> set[str]:
-    """Render Requirement C controls when customer_name is unresolved; returns handled tokens."""
-    if not parsed.customer_name:
-        return set()
-    res = parsed.customer_resolution
-    if res is not None and res.match is not None:
-        return set()
+def _on_open_new_customer_form(spoken_name: str) -> None:
+    """Open the two-field New customer form (writes nothing to DB)."""
+    st.session_state["bva_new_customer_form_name"] = spoken_name.strip()
+    st.session_state["bva_sahi_naam_open"] = False
 
-    unresolved_name = parsed.customer_name
-    st.warning(f"Customer '{unresolved_name}' not found in records")
 
-    dismissed: set[str] = set(st.session_state.get("bva_dismissed_suggestions", set()))
-    cust_suggestions = [
-        s
-        for s in find_fuzzy_suggestions(conn, unresolved_name)
-        if s.entity_kind == "customer"
-        and f"customer:{unresolved_name.casefold()}" not in dismissed
-    ]
-    for s_idx, suggestion in enumerate(cust_suggestions):
-        _render_single_suggestion(
-            suggestion,
-            db_path,
-            key_prefix=f"bva_unres_cust_{s_idx}",
-            target_override=unresolved_name,
+def _on_open_sahi_naam() -> None:
+    """Reveal fuzzy customer candidates and manual customer name input."""
+    st.session_state["bva_sahi_naam_open"] = True
+    st.session_state["bva_new_customer_form_name"] = None
+
+
+def _on_save_new_customer_form(db_path: Path) -> None:
+    """Build a pending proposal with the new customer's Naam and optional Phone (no DB write yet)."""
+    naam = st.session_state.get("bva_new_cust_name", "").strip()
+    if not naam:
+        st.session_state["bva_new_cust_form_error"] = "Naam zaroori hai."
+        return
+    phone = st.session_state.get("bva_new_cust_phone", "").strip()
+    st.session_state["bva_new_cust_form_error"] = None
+    _reset_flow_substates()
+    current_text = st.session_state.get("bva_command_text", "")
+    with closing(connect(db_path)) as cb_conn:
+        init_db(cb_conn)
+        st.session_state["bva_last_result"] = _run_selected_parser(
+            cb_conn,
+            current_text,
+            create_new_customer_name=naam,
+            new_customer_phone=phone or None,
         )
 
-    c_inp, c_btn = st.columns([3, 1])
-    c_inp.text_input(
-        "Correct customer name",
-        key="bva_customer_correction_input",
-        placeholder="Type correct customer name",
-        label_visibility="collapsed",
-    )
-    c_btn.button(
-        "Replace",
-        key="bva_customer_correction_btn",
-        on_click=_on_replace_customer,
-        args=(unresolved_name, db_path),
-        use_container_width=True,
-    )
-    return {t.casefold() for t in unresolved_name.split()}
 
-
-def _render_fuzzy_suggestions(
-    conn,
-    command_text: str,
-    db_path: Path,
-    *,
-    exclude_tokens: set[str] | None = None,
-) -> None:
-    """Render confirmed-only fuzzy suggestions; separate Customer and Item groups if both match."""
-    excluded = exclude_tokens or set()
-    dismissed: set[str] = set(st.session_state.get("bva_dismissed_suggestions", set()))
-    suggestions = [
-        s
-        for s in find_fuzzy_suggestions(conn, command_text)
-        if s.token.casefold() not in excluded
-        and f"{s.entity_kind}:{s.token.casefold()}" not in dismissed
-    ]
-    if not suggestions:
-        return
-
-    grouped: dict[str, list[FuzzySuggestion]] = {}
-    for s in suggestions:
-        grouped.setdefault(s.token.casefold(), []).append(s)
-
-    for tok_idx, group in enumerate(grouped.values()):
-        for kind_idx, suggestion in enumerate(group):
-            _render_single_suggestion(
-                suggestion,
-                db_path,
-                key_prefix=f"bva_fuzzy_{tok_idx}_{kind_idx}_{suggestion.entity_kind}",
-            )
-
-
-def _render_questions(conn, parsed: ParsedCommand, db_path: Path) -> None:
-    unit_mismatches = _suggested_unit_answers(conn, parsed)
-    current_text_cf = st.session_state.get("bva_command_text", "").casefold()
-
-    for idx, question in enumerate(parsed.questions):
-        st.warning(question)
-        q_lower = question.lower()
-        is_payment_q = "cash" in q_lower and "udhaar" in q_lower
-
-        if is_payment_q:
-            c_udhaar, c_cash, c_cancel = st.columns(3)
-            c_udhaar.button(
-                "Credit",
-                type="primary",
-                key=f"bva_qa_udhaar_{idx}",
-                on_click=_on_quick_answer,
-                args=("udhaar", db_path),
-                use_container_width=True,
-            )
-            c_cash.button(
-                "Cash",
-                key=f"bva_qa_cash_{idx}",
-                on_click=_on_quick_answer,
-                args=("cash", db_path),
-                use_container_width=True,
-            )
-            c_cancel.button(
-                "Cancel",
-                key=f"bva_qa_pay_cancel_{idx}",
-                on_click=_on_clear_last_result,
-                use_container_width=True,
-            )
-            continue
-
-        matched_unit: tuple[str, str, str, str] | None = None
-        for entry in unit_mismatches:
-            cat_name, raw_name, cat_unit, _ = entry
-            if (
-                cat_name.lower() in q_lower
-                or (raw_name and raw_name.lower() in q_lower)
-                or cat_unit.lower() in q_lower
-            ):
-                matched_unit = entry
-                break
-
-        if matched_unit is not None:
-            cat_name, raw_name, _, label = matched_unit
-            target_item = (
-                raw_name if raw_name and raw_name.lower() in current_text_cf else cat_name
-            )
-            c_unit, c_cancel = st.columns(2)
-            c_unit.button(
-                label,
-                type="primary",
-                key=f"bva_qa_unit_{idx}",
-                on_click=_on_quick_answer,
-                args=(label, db_path, target_item),
-                use_container_width=True,
-            )
-            c_cancel.button(
-                "Cancel",
-                key=f"bva_qa_unit_cancel_{idx}",
-                on_click=_on_clear_last_result,
-                use_container_width=True,
-            )
-            continue
-
-        ans_key = f"bva_followup_answer_{idx}"
+def _render_new_customer_form(default_name: str, db_path: Path) -> None:
+    """Render the two-field New customer form (Naam required, Phone optional, Save)."""
+    with st.container(border=True):
+        st.markdown("**Naya customer add karein**")
+        if st.session_state.get("bva_new_cust_form_error"):
+            st.error(st.session_state["bva_new_cust_form_error"])
         st.text_input(
-            "Answer / clarification",
-            key=ans_key,
-            placeholder="e.g. cash, udhaar, or 2 litre",
+            "Naam *",
+            value=default_name,
+            key="bva_new_cust_name",
+            placeholder="Customer ka naam likhein",
         )
-        st.button(
-            "Re-submit with answer",
-            key=f"bva_resubmit_btn_{idx}",
-            on_click=_on_resubmit_with_answer,
-            args=(ans_key, db_path),
+        st.text_input(
+            "Phone (optional)",
+            key="bva_new_cust_phone",
+            placeholder="e.g. 0300-1234567",
+        )
+        c_save, c_cancel = st.columns(2)
+        c_save.button(
+            "Save",
+            type="primary",
+            key="bva_new_cust_save_btn",
+            on_click=_on_save_new_customer_form,
+            args=(db_path,),
+            use_container_width=True,
+        )
+        c_cancel.button(
+            "Cancel",
+            key="bva_new_cust_cancel_btn",
+            on_click=_on_clear_last_result,
+            use_container_width=True,
         )
 
 
-def _render_rewrite_summary(db_path: Path) -> None:
-    """Render visible changes made by rewrite_command, unknown words, and restore button."""
+def _render_details_expander(res: ProcessUIResult, db_path: Path) -> None:
+    """Render Intent, Source, Fallback, and rewrite details inside a collapsed expander."""
+    parsed = res.parsed
     rewrite_res: RewriteResult | None = st.session_state.get("bva_last_rewrite")
-    if rewrite_res is None:
-        return
-    if rewrite_res.error:
-        st.caption("Spelling suggestions unavailable")
-        return
+    with st.expander("Details", expanded=False):
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("Intent", parsed.intent)
+        col2.metric("Source", res.source)
+        col3.metric("Fallback", "Yes" if res.used_fallback else "No")
+        col4.metric("Amount", f"Rs {parsed.amount}" if parsed.amount is not None else "-")
 
-    if rewrite_res.changes or rewrite_res.corrected_text != rewrite_res.original_text:
-        with st.container(border=True):
-            st.markdown("**Changes made:**")
-            for ch in rewrite_res.changes:
-                reason_part = f" — {ch.reason}" if ch.reason else ""
-                st.write(f"- `{ch.from_word}` → `{ch.to_word}`{reason_part}")
-            st.button(
-                "Restore original text",
-                key="bva_restore_original_btn",
-                on_click=_on_restore_original_text,
-                args=(rewrite_res.original_text, db_path),
-            )
-
-    for word in rewrite_res.unknown_words:
-        st.warning(f"'{word}' — not in catalogue")
+        if rewrite_res is not None:
+            if rewrite_res.error:
+                st.caption("Spelling suggestions unavailable")
+            else:
+                if (
+                    rewrite_res.changes
+                    or rewrite_res.corrected_text != rewrite_res.original_text
+                ):
+                    st.markdown("**Changes made:**")
+                    for ch in rewrite_res.changes:
+                        reason_part = f" — {ch.reason}" if ch.reason else ""
+                        st.write(f"- `{ch.from_word}` → `{ch.to_word}`{reason_part}")
+                    st.button(
+                        "Restore original text",
+                        key="bva_restore_original_btn",
+                        on_click=_on_restore_original_text,
+                        args=(rewrite_res.original_text, db_path),
+                    )
+                for word in rewrite_res.unknown_words:
+                    st.caption(f"'{word}' — not in catalogue")
 
 
 def _on_select_existing_customer(customer_id: int, db_path: Path) -> None:
     """Resolve duplicate-name disambiguation by selecting an existing customer."""
+    _reset_flow_substates()
     current_text = st.session_state.get("bva_command_text", "")
     with closing(connect(db_path)) as cb_conn:
         init_db(cb_conn)
@@ -552,36 +472,22 @@ def _on_select_existing_customer(customer_id: int, db_path: Path) -> None:
         )
 
 
-def _on_create_new_customer(spoken_name: str, db_path: Path) -> None:
-    """Resolve duplicate-name disambiguation by creating a new pending customer (preview only)."""
-    current_text = st.session_state.get("bva_command_text", "")
-    note = st.session_state.get("bva_disambig_new_note", "").strip()
-    st.session_state["bva_disambig_new_note"] = ""
-    with closing(connect(db_path)) as cb_conn:
-        init_db(cb_conn)
-        st.session_state["bva_last_result"] = _run_selected_parser(
-            cb_conn,
-            current_text,
-            create_new_customer_name=spoken_name,
-            new_customer_phone=note or None,
-        )
-
-
 def _render_customer_disambiguation(
     disambig: CustomerDisambiguation, db_path: Path
 ) -> None:
-    """Render duplicate/existing customer disambiguation before generating final preview."""
+    """Render duplicate/existing customer disambiguation (buttons + Naya customer)."""
+    form_name = st.session_state.get("bva_new_customer_form_name")
+    if form_name is not None:
+        _render_new_customer_form(form_name or disambig.spoken_name, db_path)
+        return
+
     with st.container(border=True):
         st.warning(
-            f"Customer '{disambig.spoken_name}' already exists. "
-            "Choose an existing customer or create a new one:"
+            f"Customer '{disambig.spoken_name}' ke liye kaunsa account select karein?"
         )
         for cand in disambig.candidates:
-            note_part = f" | Note/Phone: {cand.phone}" if cand.phone else ""
-            label = (
-                f"Use existing #{cand.customer_id}: {cand.name}"
-                f"{note_part} (Balance: Rs {cand.balance})"
-            )
+            note_part = f" ({cand.phone})" if cand.phone else ""
+            label = f"{cand.name}{note_part} — Balance: Rs {cand.balance}"
             st.button(
                 label,
                 key=f"bva_disambig_exist_{cand.customer_id}",
@@ -590,18 +496,13 @@ def _render_customer_disambiguation(
                 use_container_width=True,
             )
 
-        st.text_input(
-            "Optional phone / distinguishing note for new customer",
-            key="bva_disambig_new_note",
-            placeholder="e.g. 0300-1234567 or Dairy shop",
-        )
         c_new, c_cancel = st.columns(2)
         c_new.button(
-            f"Create new customer '{disambig.spoken_name}'",
+            "Naya customer",
             type="primary",
             key="bva_disambig_create_new_btn",
-            on_click=_on_create_new_customer,
-            args=(disambig.spoken_name, db_path),
+            on_click=_on_open_new_customer_form,
+            args=(disambig.spoken_name,),
             use_container_width=True,
         )
         c_cancel.button(
@@ -612,113 +513,93 @@ def _render_customer_disambiguation(
         )
 
 
+def _render_unknown_customer_step(
+    conn, parsed: ParsedCommand, db_path: Path
+) -> None:
+    """Render Step c: unknown customer prompt with [Haan] and [Sahi naam likhein]."""
+    unresolved_name = (parsed.customer_name or "").strip()
+    form_name = st.session_state.get("bva_new_customer_form_name")
+    if form_name is not None:
+        _render_new_customer_form(form_name or unresolved_name.title(), db_path)
+        return
+
+    with st.container(border=True):
+        if st.session_state.get("bva_sahi_naam_open"):
+            st.warning(f"'{unresolved_name}' ki jagah sahi customer select ya likhein:")
+            cust_suggestions = [
+                s
+                for s in find_fuzzy_suggestions(conn, unresolved_name)
+                if s.entity_kind == "customer"
+            ]
+            for s_idx, suggestion in enumerate(cust_suggestions):
+                for c_idx, cand in enumerate(suggestion.candidates):
+                    st.button(
+                        cand,
+                        type="primary" if (s_idx == 0 and c_idx == 0) else "secondary",
+                        key=f"bva_unres_cust_{s_idx}_cand_{c_idx}",
+                        on_click=_on_apply_suggestion,
+                        args=(unresolved_name, cand, db_path),
+                        use_container_width=True,
+                    )
+
+            c_inp, c_btn = st.columns([3, 1])
+            c_inp.text_input(
+                "Correct customer name",
+                key="bva_customer_correction_input",
+                placeholder="Sahi naam likhein",
+                label_visibility="collapsed",
+            )
+            c_btn.button(
+                "Update",
+                key="bva_customer_correction_btn",
+                on_click=_on_replace_customer,
+                args=(unresolved_name, db_path),
+                use_container_width=True,
+            )
+            st.button(
+                "Cancel",
+                key="bva_unres_cust_cancel_btn",
+                on_click=_on_clear_last_result,
+                use_container_width=True,
+            )
+            return
+
+        st.warning(
+            f"Ye naam ('{unresolved_name}') record mein nahi hai. Naya customer add karein?"
+        )
+        c_yes, c_fix, c_cancel = st.columns(3)
+        c_yes.button(
+            "Haan",
+            type="primary",
+            key="bva_unres_cust_haan_btn",
+            on_click=_on_open_new_customer_form,
+            args=(unresolved_name.title(),),
+            use_container_width=True,
+        )
+        c_fix.button(
+            "Sahi naam likhein",
+            key="bva_unres_cust_fix_btn",
+            on_click=_on_open_sahi_naam,
+            use_container_width=True,
+        )
+        c_cancel.button(
+            "Cancel",
+            key="bva_unres_cust_cancel_btn",
+            on_click=_on_clear_last_result,
+            use_container_width=True,
+        )
+
+
 def _render_process_result(
     conn, store: ProposalStore, res: ProcessUIResult, db_path: Path
 ) -> None:
     parsed = res.parsed
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Intent", parsed.intent)
-    col2.metric("Source", res.source)
-    col3.metric("Fallback", "Yes" if res.used_fallback else "No")
-    col4.metric("Amount", f"Rs {parsed.amount}" if parsed.amount is not None else "-")
-
-    if res.error:
-        st.error(res.error)
+    current_cmd = st.session_state.get("bva_command_text", parsed.raw_text)
 
     if res.answer:
         st.success(res.answer)
-
-    _render_rewrite_summary(db_path)
-    if res.customer_disambiguation is not None:
-        _render_customer_disambiguation(res.customer_disambiguation, db_path)
+        _render_details_expander(res, db_path)
         return
-
-    if parsed.intent != "cash_sale":
-        handled_tokens = _render_unresolved_customer(conn, parsed, db_path)
-    else:
-        handled_tokens = set()
-    current_cmd = st.session_state.get("bva_command_text", parsed.raw_text)
-    _render_fuzzy_suggestions(
-        conn, current_cmd, db_path, exclude_tokens=handled_tokens
-    )
-
-    if parsed.questions:
-        _render_questions(conn, parsed, db_path)
-
-    if res.proposal is not None and res.proposal.status == "pending":
-        prop = res.proposal
-        with st.container(border=True):
-            st.subheader("Invoice Preview — Confirm?")
-            if prop.pending_customer_name:
-                note_suffix = (
-                    f" ({prop.pending_customer_phone})"
-                    if prop.pending_customer_phone
-                    else ""
-                )
-                customer_label = (
-                    f"{prop.pending_customer_name}{note_suffix} "
-                    "(new — added to Udhaar Khata on Confirm)"
-                )
-            else:
-                customer_label = prop.customer_name or "Walk-in"
-            st.markdown(
-                f"**Customer:** {customer_label} &nbsp;|&nbsp; **Type:** `{prop.type}`"
-            )
-            if prop.lines:
-                st.table(
-                    [
-                        {
-                            "Item": line.item_name,
-                            "Qty": _format_decimal(line.quantity),
-                            "Unit": line.unit,
-                            "Rate (Rs)": line.unit_price,
-                            "Line Total (Rs)": line.line_total,
-                        }
-                        for line in prop.lines
-                    ]
-                )
-            st.markdown(f"### **Total: Rs {prop.total_amount}**")
-
-            c_confirm, c_cancel = st.columns(2)
-            if c_confirm.button(
-                "Confirm",
-                type="primary",
-                key="bva_confirm_btn",
-                use_container_width=True,
-            ):
-                outcome = confirm_ui_proposal(conn, store, prop.proposal_id)
-                if outcome.ok and outcome.result is not None:
-                    st.session_state["bva_action_message"] = (
-                        "success",
-                        f"Committed transaction #{outcome.result.transaction_result.transaction.id} "
-                        f"(Rs {outcome.result.transaction_result.transaction.total_amount}).",
-                    )
-                    st.session_state["bva_last_result"] = None
-                else:
-                    st.session_state["bva_action_message"] = (
-                        "error",
-                        outcome.error or "Confirmation failed.",
-                    )
-                st.rerun()
-
-            if c_cancel.button(
-                "Cancel",
-                key="bva_cancel_btn",
-                use_container_width=True,
-            ):
-                outcome = cancel_ui_proposal(store, prop.proposal_id)
-                if outcome.ok:
-                    st.session_state["bva_action_message"] = (
-                        "info",
-                        "Proposal cancelled. Nothing written to ledger.",
-                    )
-                    st.session_state["bva_last_result"] = None
-                else:
-                    st.session_state["bva_action_message"] = (
-                        "error",
-                        outcome.error or "Cancel failed.",
-                    )
-                st.rerun()
 
     if res.undo_proposal is not None and res.undo_proposal.status == "pending":
         undo_prop = res.undo_proposal
@@ -768,6 +649,226 @@ def _render_process_result(
                         outcome.error or "Cancel failed.",
                     )
                 st.rerun()
+        _render_details_expander(res, db_path)
+        return
+
+    # Priority 3a: Unknown item or unit mismatch (single suggested fix button)
+    unit_mismatches = _suggested_unit_answers(conn, parsed)
+    if unit_mismatches:
+        cat_name, raw_name, _, label = unit_mismatches[0]
+        target_item = (
+            raw_name
+            if raw_name and raw_name.lower() in current_cmd.casefold()
+            else cat_name
+        )
+        with st.container(border=True):
+            st.warning(f"'{target_item}' ke liye '{label}' istemal karein?")
+            c_unit, c_cancel = st.columns(2)
+            c_unit.button(
+                label,
+                type="primary",
+                key="bva_qa_unit_0",
+                on_click=_on_quick_answer,
+                args=(label, db_path, target_item),
+                use_container_width=True,
+            )
+            c_cancel.button(
+                "Cancel",
+                key="bva_qa_unit_cancel_0",
+                on_click=_on_clear_last_result,
+                use_container_width=True,
+            )
+        _render_details_expander(res, db_path)
+        return
+
+    item_suggestions = [
+        s for s in find_fuzzy_suggestions(conn, current_cmd) if s.entity_kind == "item"
+    ]
+    if item_suggestions:
+        s = item_suggestions[0]
+        suggested = s.candidates[0]
+        with st.container(border=True):
+            st.warning(f"Kya aapka matlab '{suggested}' tha ('{s.token}' ki jagah)?")
+            c_fix, c_cancel = st.columns(2)
+            c_fix.button(
+                suggested,
+                type="primary",
+                key="bva_fuzzy_0_0_item_yes",
+                on_click=_on_apply_suggestion,
+                args=(s.token, suggested, db_path),
+                use_container_width=True,
+            )
+            c_cancel.button(
+                "Cancel",
+                key="bva_fuzzy_0_0_item_cancel",
+                on_click=_on_clear_last_result,
+                use_container_width=True,
+            )
+        _render_details_expander(res, db_path)
+        return
+
+    unresolved_items = [
+        slot
+        for slot in parsed.items
+        if slot.resolution is None or slot.resolution.match is None
+    ]
+    if unresolved_items:
+        with st.container(border=True):
+            st.warning(
+                f"Item '{unresolved_items[0].raw_name}' catalogue mein nahi mila. "
+                "Upar sahi naam likh kar dubara Process karein."
+            )
+            st.button(
+                "Cancel",
+                key="bva_item_unknown_cancel_btn",
+                on_click=_on_clear_last_result,
+                use_container_width=True,
+            )
+        _render_details_expander(res, db_path)
+        return
+
+    # Priority 3b: Multiple matching customers
+    if res.customer_disambiguation is not None:
+        _render_customer_disambiguation(res.customer_disambiguation, db_path)
+        _render_details_expander(res, db_path)
+        return
+
+    # Priority 3c: Unknown customer name (never shown for cash_sale)
+    if (
+        parsed.intent != "cash_sale"
+        and parsed.customer_name
+        and (parsed.customer_resolution is None or parsed.customer_resolution.match is None)
+        and (res.proposal is None or not res.proposal.pending_customer_name)
+    ):
+        _render_unknown_customer_step(conn, parsed, db_path)
+        _render_details_expander(res, db_path)
+        return
+
+    # Priority 3d: Cash or credit missing
+    has_payment_q = any(
+        "cash" in q.lower() and "udhaar" in q.lower() for q in parsed.questions
+    ) or (parsed.intent == "unknown" and "payment_type" in parsed.missing_slots)
+    if has_payment_q:
+        with st.container(border=True):
+            st.warning("Ye cash sale hai ya udhaar?")
+            c_udhaar, c_cash, c_cancel = st.columns(3)
+            c_udhaar.button(
+                "Udhaar",
+                type="primary",
+                key="bva_qa_udhaar_0",
+                on_click=_on_quick_answer,
+                args=("udhaar", db_path),
+                use_container_width=True,
+            )
+            c_cash.button(
+                "Cash",
+                key="bva_qa_cash_0",
+                on_click=_on_quick_answer,
+                args=("cash", db_path),
+                use_container_width=True,
+            )
+            c_cancel.button(
+                "Cancel",
+                key="bva_qa_pay_cancel_0",
+                on_click=_on_clear_last_result,
+                use_container_width=True,
+            )
+        _render_details_expander(res, db_path)
+        return
+
+    # Any remaining non-proposal question/error
+    if res.proposal is None or res.proposal.status != "pending":
+        if parsed.questions:
+            st.warning(parsed.questions[0])
+        elif res.error:
+            st.error(res.error)
+        _render_details_expander(res, db_path)
+        return
+
+    # Final Step: ONE Summary Card with [Confirm] and [Cancel]
+    prop = res.proposal
+    with st.container(border=True):
+        st.subheader("Invoice Preview — Confirm?")
+        if prop.pending_customer_name:
+            note_suffix = (
+                f" ({prop.pending_customer_phone})"
+                if prop.pending_customer_phone
+                else ""
+            )
+            customer_label = (
+                f"{prop.pending_customer_name}{note_suffix} "
+                "(new — added to Udhaar Khata on Confirm)"
+            )
+        else:
+            customer_label = prop.customer_name or "Walk-in"
+        type_label = {
+            "cash_sale": "Cash",
+            "credit_sale": "Udhaar",
+            "payment_received": "Payment Received",
+            "stock_purchase": "Stock Purchase",
+        }.get(prop.type, prop.type)
+        st.markdown(
+            f"**Customer:** {customer_label} &nbsp;|&nbsp; **Type:** {type_label}"
+        )
+        if prop.lines:
+            st.table(
+                [
+                    {
+                        "Item": line.item_name,
+                        "Qty": _format_decimal(line.quantity),
+                        "Unit": line.unit,
+                        "Rate (Rs)": line.unit_price,
+                        "Line Total (Rs)": line.line_total,
+                    }
+                    for line in prop.lines
+                ]
+            )
+        st.markdown(f"### **Total: Rs {prop.total_amount}**")
+
+        c_confirm, c_cancel = st.columns(2)
+        if c_confirm.button(
+            "Confirm",
+            type="primary",
+            key="bva_confirm_btn",
+            use_container_width=True,
+        ):
+            outcome = confirm_ui_proposal(conn, store, prop.proposal_id)
+            if outcome.ok and outcome.result is not None:
+                st.session_state["bva_action_message"] = (
+                    "success",
+                    f"Committed transaction #{outcome.result.transaction_result.transaction.id} "
+                    f"(Rs {outcome.result.transaction_result.transaction.total_amount}).",
+                )
+                st.session_state["bva_last_result"] = None
+                _reset_flow_substates()
+            else:
+                st.session_state["bva_action_message"] = (
+                    "error",
+                    outcome.error or "Confirmation failed.",
+                )
+            st.rerun()
+
+        if c_cancel.button(
+            "Cancel",
+            key="bva_cancel_btn",
+            use_container_width=True,
+        ):
+            outcome = cancel_ui_proposal(store, prop.proposal_id)
+            if outcome.ok:
+                st.session_state["bva_action_message"] = (
+                    "info",
+                    "Proposal cancelled. Nothing written to ledger.",
+                )
+                st.session_state["bva_last_result"] = None
+                _reset_flow_substates()
+            else:
+                st.session_state["bva_action_message"] = (
+                    "error",
+                    outcome.error or "Cancel failed.",
+                )
+            st.rerun()
+
+    _render_details_expander(res, db_path)
 
 
 def render_app(db_path: Path | None = None) -> None:
@@ -878,25 +979,6 @@ def render_app(db_path: Path | None = None) -> None:
             background-color: #F5F7FF !important;
             border: 1px solid rgba(82, 113, 255, 0.16) !important;
         }
-        .st-key-bva_audio_input {
-            max-width: 520px;
-            margin: 0.25rem auto;
-            padding: 1rem 1.25rem;
-            border: 1.5px solid #5271FF;
-            border-radius: 12px;
-            background: #FFFFFF;
-            transition: border-color 0.2s ease, box-shadow 0.2s ease;
-        }
-        .st-key-bva_audio_input:has(button[aria-label*="Stop" i]) {
-            border-color: #E53935;
-            box-shadow: 0 0 0 3px rgba(229, 57, 53, 0.16);
-        }
-        .bva-recorder-caption {
-            text-align: center;
-            color: #64748B;
-            font-size: 0.85rem;
-            margin: 0.15rem 0 0.5rem 0;
-        }
         div[data-testid="stButton"] button[kind="primary"] {
             background-color: #5271FF;
             border-color: #5271FF;
@@ -926,14 +1008,14 @@ def render_app(db_path: Path | None = None) -> None:
         .st-key-bva_cancel_btn button,
         .st-key-bva_agent_undo_cancel_btn button,
         .st-key-bva_undo_cancel_btn button,
+        .st-key-bva_new_cust_cancel_btn button,
+        .st-key-bva_unres_cust_cancel_btn button,
+        .st-key-bva_disambig_cancel_btn button,
+        .st-key-bva_item_unknown_cancel_btn button,
         [class^="st-key-bva_qa_pay_cancel_"] button,
         [class*=" st-key-bva_qa_pay_cancel_"] button,
         [class^="st-key-bva_qa_unit_cancel_"] button,
         [class*=" st-key-bva_qa_unit_cancel_"] button,
-        [class^="st-key-bva_unres_cust_"][class*="_cancel"] button,
-        [class*=" st-key-bva_unres_cust_"][class*="_cancel"] button,
-        [class^="st-key-bva_fuzzy_"][class*="_customer_cancel"] button,
-        [class*=" st-key-bva_fuzzy_"][class*="_customer_cancel"] button,
         [class^="st-key-bva_fuzzy_"][class*="_item_cancel"] button,
         [class*=" st-key-bva_fuzzy_"][class*="_item_cancel"] button {
             border: 1px solid #E53935 !important;
@@ -943,14 +1025,14 @@ def render_app(db_path: Path | None = None) -> None:
         .st-key-bva_cancel_btn button:hover,
         .st-key-bva_agent_undo_cancel_btn button:hover,
         .st-key-bva_undo_cancel_btn button:hover,
+        .st-key-bva_new_cust_cancel_btn button:hover,
+        .st-key-bva_unres_cust_cancel_btn button:hover,
+        .st-key-bva_disambig_cancel_btn button:hover,
+        .st-key-bva_item_unknown_cancel_btn button:hover,
         [class^="st-key-bva_qa_pay_cancel_"] button:hover,
         [class*=" st-key-bva_qa_pay_cancel_"] button:hover,
         [class^="st-key-bva_qa_unit_cancel_"] button:hover,
         [class*=" st-key-bva_qa_unit_cancel_"] button:hover,
-        [class^="st-key-bva_unres_cust_"][class*="_cancel"] button:hover,
-        [class*=" st-key-bva_unres_cust_"][class*="_cancel"] button:hover,
-        [class^="st-key-bva_fuzzy_"][class*="_customer_cancel"] button:hover,
-        [class*=" st-key-bva_fuzzy_"][class*="_customer_cancel"] button:hover,
         [class^="st-key-bva_fuzzy_"][class*="_item_cancel"] button:hover,
         [class*=" st-key-bva_fuzzy_"][class*="_item_cancel"] button:hover {
             background-color: #FEF2F2 !important;
@@ -1032,28 +1114,6 @@ def render_app(db_path: Path | None = None) -> None:
                             st.session_state["bva_recorded_audio_name"] = decoded.filename
                         else:
                             st.error(decoded.error or "Invalid audio recording.")
-
-                with st.expander("Fallback browser recorder"):
-                    audio_file = st.audio_input(
-                        "Record voice command (press to start, press again to stop)",
-                        key="bva_audio_input",
-                    )
-                    st.markdown(
-                        '<p class="bva-recorder-caption">'
-                        "Press to start recording, press again to stop."
-                        "</p>",
-                        unsafe_allow_html=True,
-                    )
-                    if audio_file is not None:
-                        fb_bytes = audio_file.getvalue()
-                        fb_sig = (len(fb_bytes), fb_bytes[:64])
-                        if fb_sig != st.session_state.get("bva_last_fallback_audio_sig"):
-                            st.session_state["bva_last_fallback_audio_sig"] = fb_sig
-                            st.session_state["bva_recorded_audio"] = fb_bytes
-                            st.session_state["bva_recorded_audio_name"] = (
-                                getattr(audio_file, "name", "recording.wav")
-                                or "recording.wav"
-                            )
 
                 if st.session_state.get("bva_recorded_audio"):
                     st.audio(st.session_state["bva_recorded_audio"])
