@@ -828,8 +828,8 @@ def test_rewrite_command_full_rewrite_lists_changes_and_allows_valid_unit_fix(
     assert res.original_text == orig
     assert res.corrected_text == "Ali ko 2 litre doodh dena"
     assert [(c.from_word, c.to_word) for c in res.changes] == [
-        ("dut", "doodh"),
         ("kilo", "litre"),
+        ("dut", "doodh"),
     ]
     assert res.unknown_words == ()
 
@@ -837,7 +837,7 @@ def test_rewrite_command_full_rewrite_lists_changes_and_allows_valid_unit_fix(
 def test_rewrite_command_rejects_kg_item_changed_to_litre_and_quantity_changes(
     ui_conn: sqlite3.Connection,
 ) -> None:
-    # chawal is a kg item -> changing kilo to litre must be rejected
+    # chawal is a kg item -> changing kilo/kg to litre must be reverted
     bad_unit_fake = FakeLLMClient(
         default_response={
             "corrected_text": "Ali ko 2 litre chawal dena",
@@ -849,10 +849,13 @@ def test_rewrite_command_rejects_kg_item_changed_to_litre_and_quantity_changes(
     )
     orig_chawal = "Ali ko 2 kilo chawal dena"
     res_unit = rewrite_command(ui_conn, bad_unit_fake, orig_chawal)
-    assert res_unit.corrected_text == orig_chawal
-    assert res_unit.error is not None
+    assert res_unit.error is None
+    assert res_unit.corrected_text == "Ali ko 2 kg chawal dena"
+    assert ("litre", "kg", "catalogue se match nahi") in [
+        (c.from_word, c.to_word, c.reason) for c in res_unit.changes
+    ]
 
-    # Quantity change (2 -> 5) must be rejected
+    # Quantity change (2 -> 5) must be reverted
     bad_qty_fake = FakeLLMClient(
         default_response={
             "corrected_text": "Ali ko 5 kilo chawal dena",
@@ -863,8 +866,11 @@ def test_rewrite_command_rejects_kg_item_changed_to_litre_and_quantity_changes(
         }
     )
     res_qty = rewrite_command(ui_conn, bad_qty_fake, orig_chawal)
-    assert res_qty.corrected_text == orig_chawal
-    assert res_qty.error is not None
+    assert res_qty.error is None
+    assert res_qty.corrected_text == "Ali ko 2 kg chawal dena"
+    assert ("5", "2", "quantity cannot change") in [
+        (c.from_word, c.to_word, c.reason) for c in res_qty.changes
+    ]
 
 
 def test_rewrite_command_reports_unknown_item_and_handles_malformed_or_error_output(
@@ -891,21 +897,37 @@ def test_rewrite_command_reports_unknown_item_and_handles_malformed_or_error_out
     assert res_bad_json.corrected_text == orig
     assert res_bad_json.error is not None
 
-    # Extra forbidden field (price) rejected by strict Pydantic
-    res_extra = rewrite_command(
+    # Extra forbidden fields (price, rate, total, stock) rejected by strict Pydantic
+    for forbidden_key in ("price", "rate", "total", "stock"):
+        res_extra = rewrite_command(
+            ui_conn,
+            FakeLLMClient(
+                default_response={
+                    "corrected_text": orig,
+                    "unknown_words": [],
+                    forbidden_key: 500,
+                }
+            ),
+            orig,
+        )
+        assert res_extra.corrected_text == orig
+        assert res_extra.error is not None
+
+    # LLM-provided `changes` field is ignored by the deterministic diff
+    res_ignored_changes = rewrite_command(
         ui_conn,
         FakeLLMClient(
             default_response={
                 "corrected_text": orig,
-                "changes": [],
-                "unknown_words": [],
-                "price": 500,
+                "changes": [{"bogus": "ignored"}],
+                "unknown_words": ["zaffran"],
             }
         ),
         orig,
     )
-    assert res_extra.corrected_text == orig
-    assert res_extra.error is not None
+    assert res_ignored_changes.error is None
+    assert res_ignored_changes.corrected_text == orig
+    assert res_ignored_changes.changes == ()
 
     # Client exception & None client keep original text with error
     res_err = rewrite_command(
@@ -970,8 +992,10 @@ def test_rewrite_command_two_arg_json_string_client_applies_rewrite_and_records_
 
     assert len(client.calls) == 1
     assert res.error is None
-    assert res.corrected_text == "Usman Tariq ko 1 kilo chini, 1 packet chai patti, 1 kilo dut"
-    assert ("Usman", "Usman Tariq") in [(c.from_word, c.to_word) for c in res.changes]
+    assert res.corrected_text == "Usman Tariq ko 1 kg chini, 1 packet chai patti, 1 kilo dut"
+    assert ("kilo", "kg", "same-unit normalisation") in [
+        (c.from_word, c.to_word, c.reason) for c in res.changes
+    ]
     assert ("chai", "chai patti") in [(c.from_word, c.to_word) for c in res.changes]
     assert any(c.to_word == "packet" for c in res.changes)
     assert "dut" in res.unknown_words
@@ -995,7 +1019,7 @@ def test_rewrite_command_two_arg_json_string_client_applies_rewrite_and_records_
     assert ("kilo", "kg") in [(c.from_word, c.to_word) for c in res_syn.changes]
     assert ("chai", "chai patti") in [(c.from_word, c.to_word) for c in res_syn.changes]
 
-    # 3. Invalid inserted unit ("litre" for kg item "chawal") is still rejected
+    # 3. Invalid inserted unit ("litre" for kg item "chawal") is reverted
     bad_insert_client = _TwoArgJsonStringClient(
         json.dumps(
             {
@@ -1006,5 +1030,207 @@ def test_rewrite_command_two_arg_json_string_client_applies_rewrite_and_records_
         )
     )
     res_bad = rewrite_command(ui_conn, bad_insert_client, "Ali ko 2 chawal udhaar")
-    assert res_bad.error is not None
+    assert res_bad.error is None
     assert res_bad.corrected_text == "Ali ko 2 chawal udhaar"
+    assert ("litre", "(none)", "catalogue se match nahi") in [
+        (c.from_word, c.to_word, c.reason) for c in res_bad.changes
+    ]
+
+
+def test_rewrite_command_kilo_to_kg_for_chini_and_rejects_cross_unit_or_doodh_kg(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    add_item(
+        ui_conn,
+        name="chini",
+        aliases=["sugar"],
+        unit="kg",
+        price=150,
+        stock=20,
+        reorder_level=5,
+    )
+    add_item(
+        ui_conn,
+        name="chai patti",
+        aliases=["tea", "patti"],
+        unit="packet",
+        price=200,
+        stock=15,
+        reorder_level=3,
+    )
+
+    orig = "Ali ko 1 kilo chini, 1 chayepati, 1 kilo dhud. cash"
+
+    # 1. kilo -> kg applied for chini in corrected_text
+    fake_applied = FakeLLMClient(
+        default_response={
+            "corrected_text": "Ali ko 1 kg chini, 1 chai patti, 1 kilo doodh. cash",
+            "unknown_words": [],
+        }
+    )
+    res_applied = rewrite_command(ui_conn, fake_applied, orig)
+    assert res_applied.error is None
+    assert res_applied.corrected_text == "Ali ko 1 kg chini, 1 chai patti, 1 kilo doodh. cash"
+
+    # 2. Cross-unit change "1 kilo chini" kilo -> litre is reverted to kg
+    fake_chini_litre = FakeLLMClient(
+        default_response={
+            "corrected_text": "1 litre chini",
+            "unknown_words": [],
+        }
+    )
+    res_chini_litre = rewrite_command(ui_conn, fake_chini_litre, "1 kilo chini")
+    assert res_chini_litre.error is None
+    assert res_chini_litre.corrected_text == "1 kg chini"
+    assert ("litre", "kg", "catalogue se match nahi") in [
+        (c.from_word, c.to_word, c.reason) for c in res_chini_litre.changes
+    ]
+
+    # 3. Quantity change "1 kilo chini" -> "2 kilo chini" is reverted
+    fake_qty_change = FakeLLMClient(
+        default_response={
+            "corrected_text": "2 kg chini",
+            "unknown_words": [],
+        }
+    )
+    res_qty = rewrite_command(ui_conn, fake_qty_change, "1 kilo chini")
+    assert res_qty.error is None
+    assert res_qty.corrected_text == "1 kg chini"
+    assert ("2", "1", "quantity cannot change") in [
+        (c.from_word, c.to_word, c.reason) for c in res_qty.changes
+    ]
+
+    # 4. "1 kilo doodh" with kilo -> kg is reverted to kilo even when "chini" (unit kg) is in the same text
+    fake_doodh_kg_with_chini = FakeLLMClient(
+        default_response={
+            "corrected_text": "1 kg chini, 1 kg doodh",
+            "unknown_words": [],
+        }
+    )
+    res_doodh_kg = rewrite_command(
+        ui_conn, fake_doodh_kg_with_chini, "1 kilo chini, 1 kilo doodh"
+    )
+    assert res_doodh_kg.error is None
+    assert res_doodh_kg.corrected_text == "1 kg chini, 1 kilo doodh"
+    assert ("kg", "kilo", "catalogue se match nahi") in [
+        (c.from_word, c.to_word, c.reason) for c in res_doodh_kg.changes
+    ]
+
+    fake_doodh_only = FakeLLMClient(
+        default_response={
+            "corrected_text": "1 kg doodh",
+            "unknown_words": [],
+        }
+    )
+    res_doodh_only = rewrite_command(ui_conn, fake_doodh_only, "1 kilo doodh")
+    assert res_doodh_only.error is None
+    assert res_doodh_only.corrected_text == "1 kilo doodh"
+    assert ("kg", "kilo", "catalogue se match nahi") in [
+        (c.from_word, c.to_word, c.reason) for c in res_doodh_only.changes
+    ]
+
+
+def test_rewrite_command_live_step1_raw_json_regression_and_doodh_litre_question(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    add_item(
+        ui_conn,
+        name="chini",
+        aliases=["sugar"],
+        unit="kg",
+        price=150,
+        stock=20,
+        reorder_level=5,
+    )
+    add_item(
+        ui_conn,
+        name="chai patti",
+        aliases=["tea", "patti"],
+        unit="packet",
+        price=200,
+        stock=15,
+        reorder_level=3,
+    )
+
+    orig = "Ali ko 1 kilo chini, 1 chayepati, 1 kilo dhud. cash"
+    step1_raw_json = json.dumps(
+        {
+            "corrected_text": "Ali ko 1 kg chini, 1 chai patti, 1 kg doodh. cash",
+            "changes": [
+                {"from_word": "kilo", "to_word": "kg", "reason": "unit mismatch"},
+                {"from_word": "chayepati", "to_word": "chai patti", "reason": "item name correction"},
+                {"from_word": "dhud", "to_word": "doodh", "reason": "item name correction"},
+            ],
+            "unknown_words": ["cash"],
+        }
+    )
+
+    class _Step1ReplayClient:
+        def __init__(self, raw: str) -> None:
+            self._raw = raw
+            self.seen_user_prompts: list[str] = []
+
+        def complete_json(self, system_prompt: str, user_prompt: str) -> str:
+            self.seen_user_prompts.append(user_prompt)
+            return self._raw
+
+        complete = complete_json
+
+    client = _Step1ReplayClient(step1_raw_json)
+    res = rewrite_command(ui_conn, client, orig)
+
+    # 1. Pre-normalisation turned "1 kilo chini" -> "1 kg chini" before LLM call, left "1 kilo dhud" alone
+    sent_payload = json.loads(client.seen_user_prompts[0])
+    assert sent_payload["command_text"] == "Ali ko 1 kg chini, 1 chayepati, 1 kilo dhud. cash"
+
+    # 2. chini kilo->kg applied, invalid doodh kg->kilo reverted, valid item changes kept, error None
+    assert res.error is None
+    assert res.corrected_text == "Ali ko 1 kg chini, 1 chai patti, 1 kilo doodh. cash"
+    assert ("kilo", "kg", "same-unit normalisation") in [
+        (c.from_word, c.to_word, c.reason) for c in res.changes
+    ]
+    assert ("kg", "kilo", "catalogue se match nahi") in [
+        (c.from_word, c.to_word, c.reason) for c in res.changes
+    ]
+    assert ("chayepati", "chai patti") in [(c.from_word, c.to_word) for c in res.changes]
+    assert ("dhud", "doodh") in [(c.from_word, c.to_word) for c in res.changes]
+
+    # 3. "cash" is a stopword, not in unknown_words
+    assert "cash" not in res.unknown_words
+
+    # 4. Parser still fires the litre question for doodh on corrected_text
+    parsed = parse_command_hybrid(ui_conn, res.corrected_text)
+    assert any("litre" in q.lower() for q in parsed.questions)
+
+    # 5. Live variant 2: "1 litre doodh" is accepted cleanly
+    litre_variant_client = _Step1ReplayClient(
+        json.dumps(
+            {
+                "corrected_text": "Ali ko 1 kg chini, 1 chai patti, 1 litre doodh. cash",
+                "unknown_words": [],
+            }
+        )
+    )
+    res_litre = rewrite_command(ui_conn, litre_variant_client, orig)
+    assert res_litre.error is None
+    assert res_litre.corrected_text == "Ali ko 1 kg chini, 1 chai patti, 1 litre doodh. cash"
+    assert ("kilo", "litre", "catalogue unit for doodh") in [
+        (c.from_word, c.to_word, c.reason) for c in res_litre.changes
+    ]
+
+    # 6. "1 kilo doodh cash" is not normalised to kg and still fires the litre question
+    doodh_only_client = _Step1ReplayClient(
+        json.dumps(
+            {
+                "corrected_text": "1 kilo doodh cash",
+                "changes": [],
+                "unknown_words": [],
+            }
+        )
+    )
+    res_doodh = rewrite_command(ui_conn, doodh_only_client, "1 kilo doodh cash")
+    assert res_doodh.error is None
+    assert res_doodh.corrected_text == "1 kilo doodh cash"
+    assert res_doodh.changes == ()
+    parsed_doodh = parse_command_hybrid(ui_conn, res_doodh.corrected_text)
+    assert any("litre" in q.lower() for q in parsed_doodh.questions)

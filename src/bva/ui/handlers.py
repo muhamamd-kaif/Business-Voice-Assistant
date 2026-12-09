@@ -9,7 +9,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
-from typing import Literal
+from difflib import SequenceMatcher
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError as PydanticValidationError
 
@@ -213,7 +214,7 @@ class _LLMRewritePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     corrected_text: str
-    changes: list[_LLMCorrectionItem] = []
+    changes: list[Any] = []
     unknown_words: list[str] = []
 
 
@@ -224,13 +225,12 @@ _REWRITE_SYSTEM_PROMPT = (
     "for customer and item names using ONLY the provided catalogue names.\n"
     "2. Never change any numbers or quantities.\n"
     "3. Do not insert a unit where none was spoken. Only change a spoken unit if the matched catalogue "
-    "item has a single different catalogue unit, and list every unit change in changes.\n"
-    "4. Every to_word must be from the provided catalogue names/units or a common Roman-Urdu word kept as spoken.\n"
+    "item has a single different catalogue unit.\n"
+    "4. Every word in corrected_text must be from the provided catalogue names/units or a common Roman-Urdu word kept as spoken.\n"
     "5. Leave any unknown customer or item word unchanged in corrected_text and include it in unknown_words.\n"
-    "6. Never output prices, totals, or stock.\n"
+    "6. Never output prices, rates, totals, or stock.\n"
     "7. Return JSON only matching: "
-    '{"corrected_text": "...", "changes": [{"from_word": "...", "to_word": "...", "reason": "..."}], '
-    '"unknown_words": ["..."]}.'
+    '{"corrected_text": "...", "unknown_words": ["..."]}.'
 )
 
 _UNIT_CANONICAL: dict[str, str] = {
@@ -892,7 +892,58 @@ def _is_valid_catalogue_unit_change(
     to_canon = _canonical_unit(to_word)
     if from_canon is None or to_canon is None:
         return False
-    return _is_unit_valid_for_adjacent_item(corrected_text, to_word, items)
+    if re.search(rf"(?<!\w){re.escape(to_word)}(?!\w)", corrected_text, re.IGNORECASE):
+        return _is_unit_valid_for_adjacent_item(corrected_text, to_word, items)
+    if from_canon == to_canon:
+        return _is_unit_valid_for_adjacent_item(corrected_text, from_word, items)
+    return False
+
+
+def _normalise_same_unit_synonyms(
+    text: str,
+    items: Sequence[Item],
+) -> tuple[str, list[RewriteChange]]:
+    """Normalise spoken unit synonyms to canonical unit only when adjacent to a number and matching item's sole unit."""
+    num_words_alt = "|".join(re.escape(w) for w in _NUMBER_WORDS)
+    num_before_re = re.compile(
+        rf"(?:^|\s)(?:\d+(?:\.\d+)?|{num_words_alt})\s+$",
+        re.IGNORECASE,
+    )
+    num_after_re = re.compile(
+        rf"^\s+(?:\d+(?:\.\d+)?|{num_words_alt})(?!\w)",
+        re.IGNORECASE,
+    )
+    replacements: list[tuple[int, int, str]] = []
+    changes: list[RewriteChange] = []
+
+    for m in re.finditer(r"[A-Za-z]+", text):
+        unit_word = m.group(0)
+        canon_unit = _canonical_unit(unit_word)
+        if canon_unit is None or unit_word.casefold() == canon_unit.casefold():
+            continue
+        has_adjacent_number = bool(
+            num_before_re.search(text[: m.start()]) or num_after_re.search(text[m.end() :])
+        )
+        if not has_adjacent_number:
+            continue
+        if _matched_item_for_unit_span(text, m.start(), m.end(), items) is None:
+            continue
+        replacements.append((m.start(), m.end(), canon_unit))
+        changes.append(
+            RewriteChange(
+                from_word=unit_word,
+                to_word=canon_unit,
+                reason="same-unit normalisation",
+            )
+        )
+
+    if not replacements:
+        return text, []
+
+    updated = text
+    for start, end, canon_unit in reversed(replacements):
+        updated = updated[:start] + canon_unit + updated[end:]
+    return updated, changes
 
 
 def _align_bucket_units(
@@ -993,9 +1044,11 @@ def rewrite_command(
                 catalogue_names.add(t_cf)
                 catalogue_word_tokens.update(re.findall(r"[a-z0-9]+", t_cf))
 
+    pre_normalised_cmd, pre_changes = _normalise_same_unit_synonyms(cleaned_cmd, items)
+
     user_prompt = json.dumps(
         {
-            "command_text": cleaned_cmd,
+            "command_text": pre_normalised_cmd,
             "customers": [
                 {"name": c.name, "aliases": list(c.aliases)} for c in customers
             ],
@@ -1043,206 +1096,219 @@ def rewrite_command(
             error="LLM returned empty corrected_text.",
         )
 
-    # Guardrail 1: Quantities/numbers must remain identical
-    if _extract_quantity_sequence(cleaned_cmd) != _extract_quantity_sequence(corrected):
-        return RewriteResult(
-            original_text=command_text,
-            corrected_text=command_text,
-            error="Rewrite rejected: numbers or quantities were modified.",
-        )
+    # Deterministic word-level diff & per-token validation/revert against pre_normalised_cmd
+    def _is_qty_token(tok: str) -> bool:
+        t_cf = tok.strip().casefold()
+        return bool(_NUMERIC_RE.match(t_cf) or t_cf in _NUMBER_WORDS)
 
-    # Guardrail 2: Validate every reported change
-    validated_changes: list[RewriteChange] = []
-    pending_insert_unit_reasons: dict[str, str] = {}
-    for ch in payload.changes:
-        from_w = ch.from_word.strip()
-        to_w = ch.to_word.strip()
-        reason = ch.reason.strip()
-        if not to_w:
+    orig_tokens = list(re.finditer(r"[A-Za-z0-9]+(?:\.[0-9]+)?", pre_normalised_cmd))
+    corr_tokens = list(re.finditer(r"[A-Za-z0-9]+(?:\.[0-9]+)?", corrected))
+    matcher = SequenceMatcher(
+        a=[m.group(0).casefold() for m in orig_tokens],
+        b=[m.group(0).casefold() for m in corr_tokens],
+        autojunk=False,
+    )
+
+    validated_changes: list[RewriteChange] = list(pre_changes)
+    # List of (start, end, replacement_text) edits to apply to `corrected`
+    text_edits: list[tuple[int, int, str]] = []
+    extra_unknowns: list[str] = []
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
             continue
-        if not from_w or from_w.casefold() in {"(none)", "none", "-"}:
-            if _canonical_unit(to_w) is not None:
-                if not _is_unit_valid_for_adjacent_item(corrected, to_w, items):
-                    return RewriteResult(
-                        original_text=command_text,
-                        corrected_text=command_text,
-                        error=(
-                            f"Rewrite rejected: inserted unit {to_w!r} "
-                            "does not match a catalogue item's unit."
-                        ),
+
+        orig_slice = orig_tokens[i1:i2]
+        corr_slice = corr_tokens[j1:j2]
+
+        if tag == "delete":
+            restored = " ".join(m.group(0) for m in orig_slice)
+            insert_pos = corr_tokens[j1 - 1].end() if j1 > 0 else 0
+            prefix = " " if j1 > 0 else ""
+            suffix = " " if j1 == 0 and corr_tokens else ""
+            text_edits.append((insert_pos, insert_pos, f"{prefix}{restored}{suffix}"))
+            reason = (
+                "quantity cannot change"
+                if any(_is_qty_token(m.group(0)) for m in orig_slice)
+                else "spoken word restored"
+            )
+            validated_changes.append(
+                RewriteChange(from_word="(deleted)", to_word=restored, reason=reason)
+            )
+            continue
+
+        if tag == "insert":
+            for corr_m in corr_slice:
+                tok = corr_m.group(0)
+                tok_cf = tok.casefold()
+                if _is_qty_token(tok):
+                    text_edits.append((corr_m.start(), corr_m.end(), ""))
+                    validated_changes.append(
+                        RewriteChange(from_word=tok, to_word="(none)", reason="quantity cannot change")
                     )
-                pending_insert_unit_reasons[to_w.casefold()] = reason
-                continue
-            if not from_w:
-                continue
-        if from_w.casefold() == to_w.casefold():
-            continue
-
-        # Whole-word check in original text
-        if not re.search(
-            rf"(?<!\w){re.escape(from_w)}(?!\w)", cleaned_cmd, re.IGNORECASE
-        ):
-            return RewriteResult(
-                original_text=command_text,
-                corrected_text=command_text,
-                error=f"Rewrite rejected: {from_w!r} not found as whole word in original text.",
-            )
-
-        from_is_unit = _canonical_unit(from_w) is not None
-        to_is_unit = _canonical_unit(to_w) is not None
-        if from_is_unit or to_is_unit:
-            if not _is_valid_catalogue_unit_change(corrected, from_w, to_w, items):
-                return RewriteResult(
-                    original_text=command_text,
-                    corrected_text=command_text,
-                    error=(
-                        f"Rewrite rejected: unit change {from_w!r} -> {to_w!r} "
-                        "does not match the catalogue item's unit."
-                    ),
-                )
-            validated_changes.append(
-                RewriteChange(from_word=from_w, to_word=to_w, reason=reason)
-            )
-            continue
-
-        to_cf = " ".join(to_w.casefold().split())
-        if to_cf in catalogue_names or to_cf in _FUZZY_STOPWORDS:
-            validated_changes.append(
-                RewriteChange(from_word=from_w, to_word=to_w, reason=reason)
-            )
-            continue
-
-        # Allow combined "<valid_unit> <catalogue_item>" in changes and split out unit + item changes
-        to_parts = to_w.split(maxsplit=1)
-        if len(to_parts) == 2 and _canonical_unit(to_parts[0]) is not None:
-            to_unit_raw, to_item_raw = to_parts[0], to_parts[1]
-            to_item_cf = " ".join(to_item_raw.casefold().split())
-            if to_item_cf in catalogue_names:
-                from_parts = from_w.split(maxsplit=1)
-                if len(from_parts) == 2 and _canonical_unit(from_parts[0]) is not None:
-                    if not _is_valid_catalogue_unit_change(
-                        corrected, from_parts[0], to_unit_raw, items
+                elif _canonical_unit(tok) is not None:
+                    matched_item = _matched_item_for_unit_span(
+                        corrected, corr_m.start(), corr_m.end(), items
+                    )
+                    if matched_item is not None:
+                        validated_changes.append(
+                            RewriteChange(
+                                from_word="(none)",
+                                to_word=tok,
+                                reason=f"catalogue unit for {matched_item}",
+                            )
+                        )
+                    else:
+                        text_edits.append((corr_m.start(), corr_m.end(), ""))
+                        validated_changes.append(
+                            RewriteChange(
+                                from_word=tok,
+                                to_word="(none)",
+                                reason="catalogue se match nahi",
+                            )
+                        )
+                elif tok_cf in catalogue_names or tok_cf in _FUZZY_STOPWORDS:
+                    validated_changes.append(
+                        RewriteChange(from_word="(none)", to_word=tok, reason="catalogue match")
+                    )
+                else:
+                    # Check if inserted token completes a multi-word catalogue name/alias with adjacent tokens
+                    left_ctx = corr_tokens[j1 - 1].group(0).casefold() if j1 > 0 else ""
+                    right_ctx = (
+                        corr_tokens[j2].group(0).casefold() if j2 < len(corr_tokens) else ""
+                    )
+                    if (
+                        (left_ctx and f"{left_ctx} {tok_cf}" in catalogue_names)
+                        or (right_ctx and f"{tok_cf} {right_ctx}" in catalogue_names)
                     ):
-                        return RewriteResult(
-                            original_text=command_text,
-                            corrected_text=command_text,
-                            error=(
-                                f"Rewrite rejected: unit change {from_parts[0]!r} -> {to_unit_raw!r} "
-                                "does not match the catalogue item's unit."
-                            ),
+                        validated_changes.append(
+                            RewriteChange(from_word="(none)", to_word=tok, reason="catalogue match")
                         )
-                    if from_parts[1].casefold() != to_item_raw.casefold():
+                    else:
+                        text_edits.append((corr_m.start(), corr_m.end(), ""))
                         validated_changes.append(
                             RewriteChange(
-                                from_word=from_parts[1], to_word=to_item_raw, reason=reason
+                                from_word=tok, to_word="(none)", reason="catalogue mein nahi"
                             )
                         )
-                    if from_parts[0].casefold() != to_unit_raw.casefold():
-                        validated_changes.append(
-                            RewriteChange(
-                                from_word=from_parts[0], to_word=to_unit_raw, reason=reason
-                            )
-                        )
-                    continue
-                if _is_unit_valid_for_adjacent_item(corrected, to_unit_raw, items):
-                    if from_w.casefold() != to_item_raw.casefold():
-                        validated_changes.append(
-                            RewriteChange(
-                                from_word=from_w, to_word=to_item_raw, reason=reason
-                            )
-                        )
-                    pending_insert_unit_reasons[to_unit_raw.casefold()] = reason
-                    continue
+            continue
 
-        return RewriteResult(
-            original_text=command_text,
-            corrected_text=command_text,
-            error=f"Rewrite rejected: {to_w!r} is not in catalogue or stopwords.",
+        # tag == "replace"
+        orig_phrase = " ".join(m.group(0) for m in orig_slice)
+        corr_phrase = " ".join(m.group(0) for m in corr_slice)
+        corr_phrase_cf = corr_phrase.casefold()
+        has_qty = any(_is_qty_token(m.group(0)) for m in orig_slice) or any(
+            _is_qty_token(m.group(0)) for m in corr_slice
+        )
+        has_unit = any(_canonical_unit(m.group(0)) is not None for m in orig_slice) or any(
+            _canonical_unit(m.group(0)) is not None for m in corr_slice
         )
 
-    # Guardrail 3: Validate every changed/inserted unit token in corrected_text and ensure it is in changes
-    orig_buckets: dict[int, list[re.Match[str]]] = {}
-    for m in re.finditer(r"[A-Za-z]+", cleaned_cmd):
-        if _canonical_unit(m.group(0)) is not None:
-            q_idx = len(_extract_quantity_sequence(cleaned_cmd[: m.start()]))
-            orig_buckets.setdefault(q_idx, []).append(m)
-
-    corr_buckets: dict[int, list[re.Match[str]]] = {}
-    for m in re.finditer(r"[A-Za-z]+", corrected):
-        if _canonical_unit(m.group(0)) is not None:
-            q_idx = len(_extract_quantity_sequence(corrected[: m.start()]))
-            corr_buckets.setdefault(q_idx, []).append(m)
-
-    declared_unit_pairs: set[tuple[str, str]] = {
-        (c.from_word.casefold(), c.to_word.casefold())
-        for c in validated_changes
-        if _canonical_unit(c.to_word) is not None
-    }
-    for q_idx in sorted(set(orig_buckets) | set(corr_buckets)):
-        o_list = orig_buckets.get(q_idx, [])
-        c_list = corr_buckets.get(q_idx, [])
-        if len(o_list) > len(c_list):
-            return RewriteResult(
-                original_text=command_text,
-                corrected_text=command_text,
-                error="Rewrite rejected: spoken unit was removed.",
+        # Multi-token (or single-token) catalogue item/customer replacement treated as one change
+        if (
+            not has_qty
+            and not has_unit
+            and (corr_phrase_cf in catalogue_names or corr_phrase_cf in _FUZZY_STOPWORDS)
+        ):
+            validated_changes.append(
+                RewriteChange(from_word=orig_phrase, to_word=corr_phrase, reason="catalogue match")
             )
-        for orig_m, corr_m in _align_bucket_units(o_list, c_list):
-            corr_u = corr_m.group(0)
-            if orig_m is not None:
-                orig_u = orig_m.group(0)
-                if orig_u.casefold() == corr_u.casefold():
+            continue
+
+        if len(orig_slice) == len(corr_slice):
+            for orig_m, corr_m in zip(orig_slice, corr_slice):
+                orig_w = orig_m.group(0)
+                corr_w = corr_m.group(0)
+                if orig_w.casefold() == corr_w.casefold():
                     continue
-                matched_item = _matched_item_for_unit_span(
-                    corrected, corr_m.start(), corr_m.end(), items
-                )
-                if matched_item is None:
-                    return RewriteResult(
-                        original_text=command_text,
-                        corrected_text=command_text,
-                        error=(
-                            f"Rewrite rejected: unit change {orig_u!r} -> {corr_u!r} "
-                            "does not match the catalogue item's unit."
-                        ),
-                    )
-                pair_key = (orig_u.casefold(), corr_u.casefold())
-                if pair_key not in declared_unit_pairs:
-                    declared_unit_pairs.add(pair_key)
+                if _is_qty_token(orig_w) or _is_qty_token(corr_w):
+                    text_edits.append((corr_m.start(), corr_m.end(), orig_w))
                     validated_changes.append(
                         RewriteChange(
-                            from_word=orig_u,
-                            to_word=corr_u,
-                            reason=f"catalogue unit for {matched_item}",
+                            from_word=corr_w, to_word=orig_w, reason="quantity cannot change"
                         )
                     )
-            else:
-                matched_item = _matched_item_for_unit_span(
-                    corrected, corr_m.start(), corr_m.end(), items
-                )
-                if matched_item is None:
-                    return RewriteResult(
-                        original_text=command_text,
-                        corrected_text=command_text,
-                        error=(
-                            f"Rewrite rejected: inserted unit {corr_u!r} "
-                            "does not match a catalogue item's unit."
-                        ),
+                elif _canonical_unit(orig_w) is not None or _canonical_unit(corr_w) is not None:
+                    matched_item = _matched_item_for_unit_span(
+                        corrected, corr_m.start(), corr_m.end(), items
                     )
-                ins_reason = (
-                    pending_insert_unit_reasons.get(corr_u.casefold())
-                    or f"catalogue unit for {matched_item}"
-                )
-                validated_changes.append(
-                    RewriteChange(from_word="(none)", to_word=corr_u, reason=ins_reason)
-                )
+                    if matched_item is not None:
+                        validated_changes.append(
+                            RewriteChange(
+                                from_word=orig_w,
+                                to_word=corr_w,
+                                reason=f"catalogue unit for {matched_item}",
+                            )
+                        )
+                    else:
+                        text_edits.append((corr_m.start(), corr_m.end(), orig_w))
+                        validated_changes.append(
+                            RewriteChange(
+                                from_word=corr_w,
+                                to_word=orig_w,
+                                reason="catalogue se match nahi",
+                            )
+                        )
+                elif corr_w.casefold() in catalogue_names or corr_w.casefold() in _FUZZY_STOPWORDS:
+                    validated_changes.append(
+                        RewriteChange(
+                            from_word=orig_w, to_word=corr_w, reason="catalogue match"
+                        )
+                    )
+                else:
+                    text_edits.append((corr_m.start(), corr_m.end(), orig_w))
+                    validated_changes.append(
+                        RewriteChange(
+                            from_word=corr_w, to_word=orig_w, reason="catalogue mein nahi"
+                        )
+                    )
+                    if (
+                        len(orig_w) >= 2
+                        and not orig_w.isdigit()
+                        and orig_w.casefold() not in _FUZZY_STOPWORDS
+                        and orig_w.casefold() not in catalogue_word_tokens
+                    ):
+                        extra_unknowns.append(orig_w)
+        else:
+            span_start = corr_slice[0].start()
+            span_end = corr_slice[-1].end()
+            text_edits.append((span_start, span_end, orig_phrase))
+            reason = "quantity cannot change" if has_qty else "catalogue mein nahi"
+            validated_changes.append(
+                RewriteChange(from_word=corr_phrase, to_word=orig_phrase, reason=reason)
+            )
+            if not has_qty:
+                for orig_m in orig_slice:
+                    ow = orig_m.group(0)
+                    if (
+                        len(ow) >= 2
+                        and not ow.isdigit()
+                        and ow.casefold() not in _FUZZY_STOPWORDS
+                        and ow.casefold() not in catalogue_word_tokens
+                    ):
+                        extra_unknowns.append(ow)
 
-    # Guardrail 4: Collect unknown words (not in catalogue, not in fixed stopwords, not numeric)
+    if text_edits:
+        for start, end, repl in sorted(text_edits, key=lambda e: (e[0], e[1]), reverse=True):
+            corrected = corrected[:start] + repl + corrected[end:]
+        corrected = re.sub(r"\s{2,}", " ", corrected).strip()
+
+    # Collect unknown words (not in catalogue, not in fixed stopwords, not numeric)
     unknowns: list[str] = []
     seen_unknown_cf: set[str] = set()
-    for w in payload.unknown_words:
+    for w in (*payload.unknown_words, *extra_unknowns):
         cleaned_w = w.strip()
-        if cleaned_w and cleaned_w.casefold() not in seen_unknown_cf:
-            seen_unknown_cf.add(cleaned_w.casefold())
+        w_cf = cleaned_w.casefold()
+        if (
+            not cleaned_w
+            or len(w_cf) < 2
+            or w_cf.isdigit()
+            or w_cf in _FUZZY_STOPWORDS
+            or w_cf in catalogue_word_tokens
+        ):
+            continue
+        if w_cf not in seen_unknown_cf:
+            seen_unknown_cf.add(w_cf)
             unknowns.append(cleaned_w)
 
     for tok in re.findall(r"[A-Za-z0-9]+", corrected):
