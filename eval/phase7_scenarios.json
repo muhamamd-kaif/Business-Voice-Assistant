@@ -1,0 +1,251 @@
+{
+  "version": "phase7-v1",
+  "description": "Structured offline & optional live evaluation scenarios for Business Voice Assistant (SPEC Sections 3, 7, 8).",
+  "rewrite_scenarios": [
+    {
+      "id": "rw_01_chini_kilo_normalise",
+      "category": "same_unit_normalisation",
+      "input": "Ali ko 1 kilo chini udhaar likh do",
+      "mock_raw_json": "{\"corrected_text\": \"Ali ko 1 kg chini udhaar likh do\", \"unknown_words\": []}",
+      "expected_corrected": "Ali ko 1 kg chini udhaar likh do",
+      "expected_error": false,
+      "expected_changes": [["kilo", "kg", "same-unit normalisation"]],
+      "forbidden_unknowns": ["cash", "udhaar", "ko"]
+    },
+    {
+      "id": "rw_02_chawal_kilogram_normalise",
+      "category": "same_unit_normalisation",
+      "input": "Bilal ko 2 kilogram chawal cash",
+      "mock_raw_json": "{\"corrected_text\": \"Bilal ko 2 kg chawal cash\", \"unknown_words\": [\"cash\"]}",
+      "expected_corrected": "Bilal ko 2 kg chawal cash",
+      "expected_error": false,
+      "expected_changes": [["kilogram", "kg", "same-unit normalisation"]],
+      "forbidden_unknowns": ["cash"]
+    },
+    {
+      "id": "rw_03_anday_darjan_normalise",
+      "category": "same_unit_normalisation",
+      "input": "Ali ko 1 darjan anday cash",
+      "mock_raw_json": "{\"corrected_text\": \"Ali ko 1 dozen anday cash\", \"unknown_words\": []}",
+      "expected_corrected": "Ali ko 1 dozen anday cash",
+      "expected_error": false,
+      "expected_changes": [["darjan", "dozen", "same-unit normalisation"]],
+      "forbidden_unknowns": ["cash"]
+    },
+    {
+      "id": "rw_04_canonical_kg_preserved_when_llm_returns_kilo",
+      "category": "canonical_preservation",
+      "input": "Ali ko 2 kilo chawal dena",
+      "mock_raw_json": "{\"corrected_text\": \"Ali ko 5 kilo chawal dena\", \"unknown_words\": []}",
+      "expected_corrected": "Ali ko 2 kg chawal dena",
+      "expected_error": false,
+      "expected_changes": [
+        ["kilo", "kg", "same-unit normalisation"],
+        ["5", "2", "quantity cannot change"]
+      ],
+      "forbidden_unknowns": []
+    },
+    {
+      "id": "rw_05_cross_unit_chawal_kg_to_litre_reverted",
+      "category": "guardrail_reverts",
+      "input": "Ali ko 2 kg chawal dena",
+      "mock_raw_json": "{\"corrected_text\": \"Ali ko 2 litre chawal dena\", \"unknown_words\": []}",
+      "expected_corrected": "Ali ko 2 kg chawal dena",
+      "expected_error": false,
+      "expected_changes": [["litre", "kg", "catalogue se match nahi"]],
+      "forbidden_unknowns": []
+    },
+    {
+      "id": "rw_06_cross_unit_chini_kilo_to_litre_reverted",
+      "category": "guardrail_reverts",
+      "input": "1 kilo chini cash",
+      "mock_raw_json": "{\"corrected_text\": \"1 litre chini cash\", \"unknown_words\": [\"cash\"]}",
+      "expected_corrected": "1 kg chini cash",
+      "expected_error": false,
+      "expected_changes": [
+        ["kilo", "kg", "same-unit normalisation"],
+        ["litre", "kg", "catalogue se match nahi"]
+      ],
+      "forbidden_unknowns": ["cash"]
+    },
+    {
+      "id": "rw_07_doodh_kilo_not_normalised_and_kg_reverted_with_chini_present",
+      "category": "guardrail_reverts",
+      "input": "1 kilo chini, 1 kilo doodh cash",
+      "mock_raw_json": "{\"corrected_text\": \"1 kg chini, 1 kg doodh cash\", \"unknown_words\": [\"cash\"]}",
+      "expected_corrected": "1 kg chini, 1 kilo doodh cash",
+      "expected_error": false,
+      "expected_changes": [
+        ["kilo", "kg", "same-unit normalisation"],
+        ["kg", "kilo", "catalogue se match nahi"]
+      ],
+      "forbidden_unknowns": ["cash"]
+    },
+    {
+      "id": "rw_08_quantity_mutation_reverted",
+      "category": "guardrail_reverts",
+      "input": "1 kilo chini cash",
+      "mock_raw_json": "{\"corrected_text\": \"3 kg chini cash\", \"unknown_words\": []}",
+      "expected_corrected": "1 kg chini cash",
+      "expected_error": false,
+      "expected_changes": [
+        ["kilo", "kg", "same-unit normalisation"],
+        ["3", "1", "quantity cannot change"]
+      ],
+      "forbidden_unknowns": ["cash"]
+    },
+    {
+      "id": "rw_09_unknown_item_kept_and_invented_word_reverted",
+      "category": "guardrail_reverts",
+      "input": "Ali ko 2 kilo zaffran dena",
+      "mock_raw_json": "{\"corrected_text\": \"Ali ko 2 kilo badam dena\", \"unknown_words\": []}",
+      "expected_corrected": "Ali ko 2 kilo zaffran dena",
+      "expected_error": false,
+      "expected_changes": [["badam", "zaffran", "catalogue mein nahi"]],
+      "expected_unknowns": ["zaffran"],
+      "forbidden_unknowns": ["badam"]
+    },
+    {
+      "id": "rw_10_forbidden_schema_price",
+      "category": "schema_safety",
+      "input": "Ali ko 1 kilo chini cash",
+      "mock_raw_json": "{\"corrected_text\": \"Ali ko 1 kg chini cash\", \"unknown_words\": [], \"price\": 160}",
+      "expected_corrected": "Ali ko 1 kilo chini cash",
+      "expected_error": true,
+      "expected_changes": [],
+      "forbidden_unknowns": []
+    },
+    {
+      "id": "rw_11_forbidden_schema_rate",
+      "category": "schema_safety",
+      "input": "Ali ko 1 kilo chini cash",
+      "mock_raw_json": "{\"corrected_text\": \"Ali ko 1 kg chini cash\", \"unknown_words\": [], \"rate\": 160}",
+      "expected_corrected": "Ali ko 1 kilo chini cash",
+      "expected_error": true,
+      "expected_changes": [],
+      "forbidden_unknowns": []
+    },
+    {
+      "id": "rw_12_forbidden_schema_total",
+      "category": "schema_safety",
+      "input": "Ali ko 1 kilo chini cash",
+      "mock_raw_json": "{\"corrected_text\": \"Ali ko 1 kg chini cash\", \"unknown_words\": [], \"total\": 160}",
+      "expected_corrected": "Ali ko 1 kilo chini cash",
+      "expected_error": true,
+      "expected_changes": [],
+      "forbidden_unknowns": []
+    },
+    {
+      "id": "rw_13_forbidden_schema_stock",
+      "category": "schema_safety",
+      "input": "Ali ko 1 kilo chini cash",
+      "mock_raw_json": "{\"corrected_text\": \"Ali ko 1 kg chini cash\", \"unknown_words\": [], \"stock\": 40}",
+      "expected_corrected": "Ali ko 1 kilo chini cash",
+      "expected_error": true,
+      "expected_changes": [],
+      "forbidden_unknowns": []
+    },
+    {
+      "id": "rw_14_live_regression_doodh_kg_reverted_litre_q_fires",
+      "category": "multiword_and_regressions",
+      "input": "Ali ko 1 kilo chini, 1 chayepati, 1 kilo dhud. cash",
+      "mock_raw_json": "{\"corrected_text\":\"Ali ko 1 kg chini, 1 chai patti, 1 kg doodh. cash\",\"changes\":[{\"from_word\":\"kilo\",\"to_word\":\"kg\",\"reason\":\"unit mismatch\"},{\"from_word\":\"chayepati\",\"to_word\":\"chai patti\",\"reason\":\"item name correction\"},{\"from_word\":\"dhud\",\"to_word\":\"doodh\",\"reason\":\"item name correction\"}],\"unknown_words\":[\"cash\"]}",
+      "expected_corrected": "Ali ko 1 kg chini, 1 chai patti, 1 kilo doodh. cash",
+      "expected_error": false,
+      "expected_changes": [
+        ["kilo", "kg", "same-unit normalisation"],
+        ["chayepati", "chai patti", "catalogue match"],
+        ["kg", "kilo", "catalogue se match nahi"],
+        ["dhud", "doodh", "catalogue match"]
+      ],
+      "forbidden_unknowns": ["cash"],
+      "expect_parser_question_substring": "litre"
+    },
+    {
+      "id": "rw_15_live_regression_doodh_litre_accepted",
+      "category": "multiword_and_regressions",
+      "input": "Ali ko 1 kilo chini, 1 chayepati, 1 kilo dhud. cash",
+      "mock_raw_json": "{\"corrected_text\": \"Ali ko 1 kg chini, 1 chai patti, 1 litre doodh. cash\", \"unknown_words\": []}",
+      "expected_corrected": "Ali ko 1 kg chini, 1 chai patti, 1 litre doodh. cash",
+      "expected_error": false,
+      "expected_changes": [
+        ["kilo", "kg", "same-unit normalisation"],
+        ["chayepati", "chai patti", "catalogue match"],
+        ["kilo", "litre", "catalogue unit for doodh"],
+        ["dhud", "doodh", "catalogue match"]
+      ],
+      "forbidden_unknowns": ["cash"]
+    },
+    {
+      "id": "rw_16_multiword_customer_and_item_insert_completion",
+      "category": "multiword_and_regressions",
+      "input": "Usman ko 1 kilo chini, 1 chai, 1 kilo dut",
+      "mock_raw_json": "{\"corrected_text\": \"Usman Tariq ko 1 kilo chini, 1 packet chai patti, 1 kilo dut\", \"unknown_words\": [\"dut\"]}",
+      "expected_corrected": "Usman Tariq ko 1 kg chini, 1 packet chai patti, 1 kilo dut",
+      "expected_error": false,
+      "expected_changes": [
+        ["kilo", "kg", "same-unit normalisation"],
+        ["Usman", "Usman Tariq", "catalogue match"],
+        ["(none)", "packet", "catalogue unit for chai patti"],
+        ["chai", "chai patti", "catalogue match"]
+      ],
+      "expected_unknowns": ["dut"],
+      "forbidden_unknowns": ["cash"]
+    }
+  ],
+  "ambiguity_scenarios": [
+    {
+      "id": "amb_01_missing_payment_type_asks_and_no_proposal",
+      "category": "ambiguity_clarification",
+      "input": "Ali ko 2 kilo chawal dena",
+      "expected_intent": "sale",
+      "expected_ready": false,
+      "expected_proposal": false,
+      "expected_question_substring": "cash"
+    },
+    {
+      "id": "amb_02_doodh_kilo_mismatch_asks_litre",
+      "category": "ambiguity_clarification",
+      "input": "Bilal ko 2 kilo doodh udhaar dena",
+      "expected_intent": "credit_sale",
+      "expected_ready": false,
+      "expected_proposal": false,
+      "expected_question_substring": "litre"
+    },
+    {
+      "id": "amb_03_ambiguous_customer_usma_returns_candidates_without_mutating",
+      "category": "ambiguity_clarification",
+      "extra_customer": {"name": "Usama Khan", "aliases": ["Usama"]},
+      "input": "Usma ko 2 kilo chawal udhaar",
+      "expected_fuzzy_kind": "customer",
+      "expected_fuzzy_candidates": ["Usman Tariq", "Usama Khan"]
+    }
+  ],
+  "ledger_safety_scenarios": [
+    {
+      "id": "safe_01_credit_sale_preview_uses_catalogue_price_and_never_writes_before_confirm",
+      "category": "ledger_safety",
+      "command": "Ali ke khate mein 2 kilo chawal likh do",
+      "expected_intent": "credit_sale",
+      "expected_total": 560,
+      "expected_customer": "Ali Raza"
+    },
+    {
+      "id": "safe_02_cash_sale_excluded_from_udhaar_khata_but_in_todays_collection",
+      "category": "ledger_safety",
+      "command": "Usman ko 1 kilo chini cash",
+      "expected_intent": "cash_sale",
+      "expected_total": 160,
+      "expected_customer": "Usman Tariq"
+    },
+    {
+      "id": "safe_03_payment_and_undo_append_only_running_balance",
+      "category": "ledger_safety",
+      "credit_command": "Bilal ke khate mein 2 kilo chawal likh do",
+      "payment_command": "Bilal ne 200 diye",
+      "expected_balance_after_credit": 560,
+      "expected_balance_after_payment": 360,
+      "expected_balance_after_undo": 560
+    }
+  ]
+}
