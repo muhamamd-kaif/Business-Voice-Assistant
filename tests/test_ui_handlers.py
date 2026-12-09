@@ -30,6 +30,7 @@ from bva.services import (
     undo_transaction,
 )
 from bva.ui.handlers import (
+    add_stock_item_ui,
     apply_word_replacement,
     build_followup_phrase,
     build_resubmit_phrase,
@@ -38,6 +39,8 @@ from bva.ui.handlers import (
     confirm_ui_proposal,
     confirm_ui_undo,
     decode_recorded_audio_payload,
+    delete_stock_item_ui,
+    ensure_default_items_seeded,
     execute_undo,
     find_fuzzy_suggestions,
     get_balances_view,
@@ -49,6 +52,7 @@ from bva.ui.handlers import (
     process_command_agent,
     rewrite_command,
     suggest_corrections,
+    update_stock_quantity_ui,
 )
 
 
@@ -1320,3 +1324,122 @@ def test_decode_recorded_audio_payload_valid_mimes_and_invalid_inputs_never_rais
         assert res.audio_bytes == b""
         assert res.filename == ""
         assert res.error is not None and len(res.error) > 0
+
+
+def test_fresh_seed_items_only_and_udhaar_vs_cash_customer_creation_rules(
+    db_conn: sqlite3.Connection,
+) -> None:
+    # 1. Fresh DB seeds items/stock only, leaving customers and transactions empty
+    added = ensure_default_items_seeded(db_conn)
+    assert added > 0
+    assert ensure_default_items_seeded(db_conn) == 0  # idempotent
+    assert get_balances_view(db_conn) == []
+    assert db_conn.execute("SELECT COUNT(*) FROM transactions;").fetchone()[0] == 0
+    assert len(get_stock_view(db_conn)) == added
+
+    store = ProposalStore()
+
+    # 2. Cash command with customer name ("Kaif ko 1 packet chai patti cash") never adds Kaif to Udhaar Khata
+    cash_res = process_command(
+        db_conn,
+        store,
+        "Kaif ko 1 packet chai patti cash",
+        allow_new_customer=True,
+        disambiguate_existing_customer=True,
+    )
+    assert cash_res.error is None
+    assert cash_res.proposal is not None
+    assert cash_res.proposal.type == "cash_sale"
+    assert db_conn.execute("SELECT COUNT(*) FROM customers;").fetchone()[0] == 0
+
+    cash_conf = confirm_ui_proposal(db_conn, store, cash_res.proposal.proposal_id)
+    assert cash_conf.ok is True
+    assert db_conn.execute("SELECT COUNT(*) FROM customers;").fetchone()[0] == 0
+    assert get_balances_view(db_conn) == []
+    assert get_todays_collection_view(db_conn).cash_sales == 450
+
+    # 3. Udhaar command for new customer ("Ali ko 2 kilo chawal udhaar"): preview writes nothing; confirm creates customer
+    udhaar_res = process_command(
+        db_conn,
+        store,
+        "Ali ko 2 kilo chawal udhaar",
+        allow_new_customer=True,
+        disambiguate_existing_customer=True,
+    )
+    assert udhaar_res.error is None
+    assert udhaar_res.customer_disambiguation is None
+    assert udhaar_res.proposal is not None
+    assert udhaar_res.proposal.pending_customer_name == "Ali"
+    assert db_conn.execute("SELECT COUNT(*) FROM customers;").fetchone()[0] == 0
+
+    udhaar_conf = confirm_ui_proposal(db_conn, store, udhaar_res.proposal.proposal_id)
+    assert udhaar_conf.ok is True
+    balances = get_balances_view(db_conn)
+    assert len(balances) == 1
+    assert balances[0].name == "Ali"
+    assert balances[0].balance == 560
+
+    # 4. Duplicate/existing name disambiguation when "Ali" already exists
+    dup_res = process_command(
+        db_conn,
+        store,
+        "Ali ko 1 kilo chini udhaar",
+        allow_new_customer=True,
+        disambiguate_existing_customer=True,
+    )
+    assert dup_res.proposal is None
+    assert dup_res.customer_disambiguation is not None
+    assert dup_res.customer_disambiguation.spoken_name.casefold() == "ali"
+    assert len(dup_res.customer_disambiguation.candidates) == 1
+    assert dup_res.customer_disambiguation.candidates[0].balance == 560
+
+    # Choosing to create a new customer creates a second Ali only after confirm
+    new_cust_res = process_command(
+        db_conn,
+        store,
+        "Ali ko 1 kilo chini udhaar",
+        allow_new_customer=True,
+        disambiguate_existing_customer=True,
+        create_new_customer_name="Ali",
+        new_customer_phone="0300-9998887",
+    )
+    assert new_cust_res.proposal is not None
+    assert db_conn.execute("SELECT COUNT(*) FROM customers;").fetchone()[0] == 1
+    assert confirm_ui_proposal(db_conn, store, new_cust_res.proposal.proposal_id).ok is True
+    all_ali = get_balances_view(db_conn, "Ali")
+    assert len(all_ali) == 2
+    by_phone = {row.phone: row for row in all_ali}
+    assert by_phone[None].balance == 560
+    assert by_phone["0300-9998887"].balance == 160
+
+
+def test_stock_tab_ui_handlers_add_update_and_delete_or_archive(
+    db_conn: sqlite3.Connection,
+) -> None:
+    add_res = add_stock_item_ui(
+        db_conn, name="biscuit", unit="packet", price=50, stock="12"
+    )
+    assert add_res.ok is True and add_res.action == "added"
+    biscuit = next(r for r in get_stock_view(db_conn) if r.name == "biscuit")
+    assert biscuit.stock == Decimal("12")
+
+    upd_res = update_stock_quantity_ui(db_conn, item_id=biscuit.item_id, new_stock="25")
+    assert upd_res.ok is True and upd_res.action == "updated"
+    assert next(r for r in get_stock_view(db_conn) if r.item_id == biscuit.item_id).stock == Decimal("25")
+
+    del_res = delete_stock_item_ui(db_conn, item_id=biscuit.item_id)
+    assert del_res.ok is True and del_res.action == "deleted"
+    assert all(r.item_id != biscuit.item_id for r in get_stock_view(db_conn))
+
+    # Item with historical sale is archived instead of hard-deleted
+    chawal = add_stock_item_ui(
+        db_conn, name="chawal", unit="kg", price=280, stock="10"
+    )
+    assert chawal.ok is True
+    chawal_row = next(r for r in get_stock_view(db_conn) if r.name == "chawal")
+    record_cash_sale(
+        db_conn, lines=[LineItemInput(item_id=chawal_row.item_id, quantity=1)]
+    )
+    arch_res = delete_stock_item_ui(db_conn, item_id=chawal_row.item_id)
+    assert arch_res.ok is True and arch_res.action == "archived"
+    assert all(r.item_id != chawal_row.item_id for r in get_stock_view(db_conn))

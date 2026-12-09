@@ -29,6 +29,7 @@ from bva.nlp.parser import WRITE_INTENTS, ParsedCommand, proposal_from_parsed
 from bva.nlp.resolver import resolve_customer, resolve_item
 from bva.services import (
     ConfirmProposalResult,
+    Customer,
     Item,
     LedgerError,
     NotFoundError,
@@ -36,8 +37,11 @@ from bva.services import (
     ProposalStore,
     Transaction,
     TransactionResult,
+    add_item,
     cancel_proposal,
     confirm_proposal,
+    delete_or_archive_item,
+    find_exact_or_alias_customers,
     get_customer,
     get_customer_balance,
     get_daily_summary,
@@ -49,6 +53,7 @@ from bva.services import (
     search_customers,
     search_items,
     undo_last_transaction,
+    update_item_stock,
 )
 
 
@@ -74,6 +79,35 @@ class DecodedAudioPayload:
 
 
 @dataclass(frozen=True, slots=True)
+class CustomerDisambiguationCandidate:
+    """Existing customer option shown when disambiguating duplicate/existing names."""
+
+    customer_id: int
+    name: str
+    phone: str | None
+    balance: int
+
+
+@dataclass(frozen=True, slots=True)
+class CustomerDisambiguation:
+    """Pending choice between existing matching customers or creating a new customer."""
+
+    spoken_name: str
+    candidates: tuple[CustomerDisambiguationCandidate, ...]
+    tx_type: Literal["credit_sale"] = "credit_sale"
+
+
+@dataclass(frozen=True, slots=True)
+class StockActionUIResult:
+    """Outcome of adding, updating, or deleting/archiving a stock item in the Stock tab."""
+
+    ok: bool
+    message: str = ""
+    error: str | None = None
+    action: Literal["added", "updated", "deleted", "archived"] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ProcessUIResult:
     """Outcome of processing one shopkeeper command in the UI."""
 
@@ -84,6 +118,7 @@ class ProcessUIResult:
     answer: str | None = None
     error: str | None = None
     used_fallback: bool = False
+    customer_disambiguation: CustomerDisambiguation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1508,16 +1543,262 @@ def transcribe_audio(
     return TranscribeUIResult(ok=True, transcript=cleaned)
 
 
+DEFAULT_CATALOGUE_ITEMS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "chawal",
+        "aliases": ("rice", "chaawal", "basmati"),
+        "unit": "kg",
+        "price": 280,
+        "stock": 50,
+        "reorder_level": 10,
+    },
+    {
+        "name": "anday",
+        "aliases": ("eggs", "anda"),
+        "unit": "dozen",
+        "price": 360,
+        "stock": 20,
+        "reorder_level": 5,
+    },
+    {
+        "name": "chini",
+        "aliases": ("sugar", "cheeni"),
+        "unit": "kg",
+        "price": 160,
+        "stock": 40,
+        "reorder_level": 8,
+    },
+    {
+        "name": "atta",
+        "aliases": ("flour", "aata"),
+        "unit": "kg",
+        "price": 150,
+        "stock": 60,
+        "reorder_level": 15,
+    },
+    {
+        "name": "daal chana",
+        "aliases": ("chana dal", "daal"),
+        "unit": "kg",
+        "price": 300,
+        "stock": 25,
+        "reorder_level": 5,
+    },
+    {
+        "name": "cooking oil",
+        "aliases": ("oil", "tail"),
+        "unit": "litre",
+        "price": 520,
+        "stock": 30,
+        "reorder_level": 6,
+    },
+    {
+        "name": "chai patti",
+        "aliases": ("tea", "patti"),
+        "unit": "packet",
+        "price": 450,
+        "stock": 18,
+        "reorder_level": 4,
+    },
+    {
+        "name": "doodh",
+        "aliases": ("milk", "tetra milk"),
+        "unit": "litre",
+        "price": 260,
+        "stock": 24,
+        "reorder_level": 6,
+    },
+    {
+        "name": "namak",
+        "aliases": ("salt",),
+        "unit": "packet",
+        "price": 60,
+        "stock": 35,
+        "reorder_level": 8,
+    },
+    {
+        "name": "sabun",
+        "aliases": ("soap", "bath soap"),
+        "unit": "piece",
+        "price": 120,
+        "stock": 30,
+        "reorder_level": 5,
+    },
+)
+
+
+def ensure_default_items_seeded(conn: sqlite3.Connection) -> int:
+    """Seed only the default items/stock catalogue when items table is completely empty."""
+    if list_items(conn, include_inactive=True):
+        return 0
+    added = 0
+    for item in DEFAULT_CATALOGUE_ITEMS:
+        add_item(conn, **item)
+        added += 1
+    return added
+
+
+def _collect_disambiguation_candidates(
+    conn: sqlite3.Connection, parsed: ParsedCommand
+) -> list[CustomerDisambiguationCandidate]:
+    """Return matching existing customers (with ID, phone/note, and balance) for credit_sale."""
+    seen_ids: set[int] = set()
+    matched: list[Customer] = []
+
+    if parsed.customer_name:
+        for cust in find_exact_or_alias_customers(conn, parsed.customer_name):
+            if cust.id not in seen_ids:
+                seen_ids.add(cust.id)
+                matched.append(cust)
+
+    if parsed.customer_resolution is not None:
+        if parsed.customer_resolution.match is not None:
+            m = parsed.customer_resolution.match
+            if m.id not in seen_ids:
+                seen_ids.add(m.id)
+                matched.append(m)
+        for cand in parsed.customer_resolution.candidates:
+            if cand.id not in seen_ids:
+                seen_ids.add(cand.id)
+                matched.append(cand)
+
+    return [
+        CustomerDisambiguationCandidate(
+            customer_id=c.id,
+            name=c.name,
+            phone=c.phone,
+            balance=get_customer_balance(conn, c.id),
+        )
+        for c in matched
+    ]
+
+
+def _build_credit_sale_result(
+    conn: sqlite3.Connection,
+    store: ProposalStore,
+    parsed: ParsedCommand,
+    source: Literal["rules", "llm"],
+    *,
+    used_fallback: bool = False,
+    allow_new_customer: bool = False,
+    disambiguate_existing_customer: bool = False,
+    selected_customer_id: int | None = None,
+    create_new_customer_name: str | None = None,
+    new_customer_phone: str | None = None,
+) -> ProcessUIResult:
+    non_customer_missing = [m for m in parsed.missing_slots if m != "customer"]
+    if non_customer_missing:
+        return ProcessUIResult(parsed=parsed, source=source, used_fallback=used_fallback)
+
+    if selected_customer_id is not None:
+        try:
+            proposal = proposal_from_parsed(
+                conn,
+                store,
+                parsed,
+                selected_customer_id=selected_customer_id,
+            )
+        except LedgerError as exc:
+            return ProcessUIResult(
+                parsed=parsed, source=source, error=str(exc), used_fallback=used_fallback
+            )
+        return ProcessUIResult(
+            parsed=parsed, source=source, proposal=proposal, used_fallback=used_fallback
+        )
+
+    if create_new_customer_name is not None:
+        try:
+            proposal = proposal_from_parsed(
+                conn,
+                store,
+                parsed,
+                allow_new_customer=True,
+                force_new_customer=True,
+                pending_customer_name=create_new_customer_name,
+                pending_customer_phone=new_customer_phone,
+            )
+        except LedgerError as exc:
+            return ProcessUIResult(
+                parsed=parsed, source=source, error=str(exc), used_fallback=used_fallback
+            )
+        return ProcessUIResult(
+            parsed=parsed, source=source, proposal=proposal, used_fallback=used_fallback
+        )
+
+    if disambiguate_existing_customer:
+        candidates = _collect_disambiguation_candidates(conn, parsed)
+        if candidates:
+            spoken = (parsed.customer_name or candidates[0].name).strip()
+            return ProcessUIResult(
+                parsed=parsed,
+                source=source,
+                proposal=None,
+                used_fallback=used_fallback,
+                customer_disambiguation=CustomerDisambiguation(
+                    spoken_name=spoken,
+                    candidates=tuple(candidates),
+                    tx_type="credit_sale",
+                ),
+            )
+
+    pending_name_display: str | None = None
+    if allow_new_customer and parsed.customer_name:
+        m_raw = re.search(
+            rf"(?<!\w){re.escape(parsed.customer_name.strip())}(?!\w)",
+            parsed.raw_text,
+            re.IGNORECASE,
+        )
+        pending_name_display = (
+            m_raw.group(0)
+            if m_raw is not None
+            else parsed.customer_name.strip().title()
+        )
+
+    try:
+        proposal = proposal_from_parsed(
+            conn,
+            store,
+            parsed,
+            allow_new_customer=allow_new_customer,
+            pending_customer_name=pending_name_display,
+        )
+    except LedgerError as exc:
+        return ProcessUIResult(
+            parsed=parsed, source=source, error=str(exc), used_fallback=used_fallback
+        )
+    return ProcessUIResult(
+        parsed=parsed, source=source, proposal=proposal, used_fallback=used_fallback
+    )
+
+
 def process_command(
     conn: sqlite3.Connection,
     store: ProposalStore,
     text: str,
     *,
     llm_client: LLMClient | None = None,
+    allow_new_customer: bool = False,
+    disambiguate_existing_customer: bool = False,
+    selected_customer_id: int | None = None,
+    create_new_customer_name: str | None = None,
+    new_customer_phone: str | None = None,
 ) -> ProcessUIResult:
     """Parse a command via parse_command_hybrid and build a preview or read-only answer."""
     parsed = parse_command_hybrid(conn, text, llm_client)
     source: Literal["rules", "llm"] = parsed.source
+
+    if parsed.intent == "credit_sale":
+        return _build_credit_sale_result(
+            conn,
+            store,
+            parsed,
+            source,
+            allow_new_customer=allow_new_customer,
+            disambiguate_existing_customer=disambiguate_existing_customer,
+            selected_customer_id=selected_customer_id,
+            create_new_customer_name=create_new_customer_name,
+            new_customer_phone=new_customer_phone,
+        )
 
     if parsed.intent in WRITE_INTENTS and parsed.is_ready:
         try:
@@ -1540,6 +1821,11 @@ def process_command_agent(
     text: str,
     *,
     llm_client: LLMClient | None = None,
+    allow_new_customer: bool = False,
+    disambiguate_existing_customer: bool = False,
+    selected_customer_id: int | None = None,
+    create_new_customer_name: str | None = None,
+    new_customer_phone: str | None = None,
 ) -> ProcessUIResult:
     """Run the tool-calling agent (with rules fallback) and map to ProcessUIResult."""
     res = run_agent(
@@ -1549,6 +1835,30 @@ def process_command_agent(
         store=store,
         undo_store=undo_store,
     )
+    if res.parsed.intent == "credit_sale" and (
+        disambiguate_existing_customer
+        or selected_customer_id is not None
+        or create_new_customer_name is not None
+        or (allow_new_customer and res.proposal is None)
+    ):
+        if res.proposal is not None:
+            try:
+                cancel_proposal(store, res.proposal.proposal_id)
+            except LedgerError:
+                pass
+        return _build_credit_sale_result(
+            conn,
+            store,
+            res.parsed,
+            res.parsed.source,
+            used_fallback=res.used_fallback,
+            allow_new_customer=allow_new_customer,
+            disambiguate_existing_customer=disambiguate_existing_customer,
+            selected_customer_id=selected_customer_id,
+            create_new_customer_name=create_new_customer_name,
+            new_customer_phone=new_customer_phone,
+        )
+
     return ProcessUIResult(
         parsed=res.parsed,
         source=res.parsed.source,
@@ -1644,6 +1954,78 @@ def get_stock_view(
         )
         for item in items
     ]
+
+
+def add_stock_item_ui(
+    conn: sqlite3.Connection,
+    *,
+    name: str,
+    unit: str,
+    price: int,
+    stock: Decimal | int | float | str,
+    reorder_level: Decimal | int | float | str = 0,
+) -> StockActionUIResult:
+    """Add a new catalogue item from the Stock tab without raising."""
+    try:
+        item = add_item(
+            conn,
+            name=name,
+            unit=unit,
+            price=price,
+            stock=stock,
+            reorder_level=reorder_level,
+        )
+    except LedgerError as exc:
+        return StockActionUIResult(ok=False, error=str(exc))
+    return StockActionUIResult(
+        ok=True,
+        action="added",
+        message=f"Added item '{item.name}' ({item.stock} {item.unit} @ Rs {item.price}/{item.unit}).",
+    )
+
+
+def update_stock_quantity_ui(
+    conn: sqlite3.Connection,
+    *,
+    item_id: int,
+    new_stock: Decimal | int | float | str,
+) -> StockActionUIResult:
+    """Update stock quantity for an existing catalogue item without raising."""
+    try:
+        item = update_item_stock(conn, item_id, new_stock)
+    except LedgerError as exc:
+        return StockActionUIResult(ok=False, error=str(exc))
+    return StockActionUIResult(
+        ok=True,
+        action="updated",
+        message=f"Updated '{item.name}' stock to {item.stock} {item.unit}.",
+    )
+
+
+def delete_stock_item_ui(
+    conn: sqlite3.Connection,
+    *,
+    item_id: int,
+) -> StockActionUIResult:
+    """Delete an unused item or archive it (is_active=0) if referenced by transaction_lines."""
+    try:
+        res = delete_or_archive_item(conn, item_id)
+    except LedgerError as exc:
+        return StockActionUIResult(ok=False, error=str(exc))
+    if res.action == "archived":
+        return StockActionUIResult(
+            ok=True,
+            action="archived",
+            message=(
+                f"Archived '{res.item.name}' (has historical transactions; "
+                "ledger history preserved)."
+            ),
+        )
+    return StockActionUIResult(
+        ok=True,
+        action="deleted",
+        message=f"Deleted unused item '{res.item.name}'.",
+    )
 
 
 def _parse_utc_ts(raw_ts: str) -> datetime:

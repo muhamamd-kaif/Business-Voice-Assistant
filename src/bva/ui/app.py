@@ -22,9 +22,11 @@ from bva.nlp.parser import ParsedCommand
 from bva.services import ProposalStore, get_item
 from bva.ui.handlers import (
     CorrectionResult,
+    CustomerDisambiguation,
     FuzzySuggestion,
     ProcessUIResult,
     RewriteResult,
+    add_stock_item_ui,
     apply_word_replacement,
     build_resubmit_phrase,
     cancel_ui_proposal,
@@ -32,6 +34,8 @@ from bva.ui.handlers import (
     confirm_ui_proposal,
     confirm_ui_undo,
     decode_recorded_audio_payload,
+    delete_stock_item_ui,
+    ensure_default_items_seeded,
     execute_undo,
     find_fuzzy_suggestions,
     get_balances_view,
@@ -44,6 +48,7 @@ from bva.ui.handlers import (
     rewrite_command,
     suggest_corrections,
     transcribe_audio,
+    update_stock_quantity_ui,
 )
 
 
@@ -84,16 +89,38 @@ def _get_transcriber() -> Transcriber | None:
     return st.session_state["bva_transcriber"]
 
 
-def _run_selected_parser(conn, text: str) -> ProcessUIResult:
+def _run_selected_parser(
+    conn,
+    text: str,
+    *,
+    selected_customer_id: int | None = None,
+    create_new_customer_name: str | None = None,
+    new_customer_phone: str | None = None,
+) -> ProcessUIResult:
     mode = st.session_state.get("bva_parser_mode", "Agent (LLM)")
     if mode == "Rules only":
-        return process_command(conn, _get_store(), text, llm_client=None)
+        return process_command(
+            conn,
+            _get_store(),
+            text,
+            llm_client=None,
+            allow_new_customer=True,
+            disambiguate_existing_customer=True,
+            selected_customer_id=selected_customer_id,
+            create_new_customer_name=create_new_customer_name,
+            new_customer_phone=new_customer_phone,
+        )
     return process_command_agent(
         conn,
         _get_store(),
         _get_undo_store(),
         text,
         llm_client=_get_llm_client(),
+        allow_new_customer=True,
+        disambiguate_existing_customer=True,
+        selected_customer_id=selected_customer_id,
+        create_new_customer_name=create_new_customer_name,
+        new_customer_phone=new_customer_phone,
     )
 
 
@@ -513,6 +540,78 @@ def _render_rewrite_summary(db_path: Path) -> None:
         st.warning(f"'{word}' — not in catalogue")
 
 
+def _on_select_existing_customer(customer_id: int, db_path: Path) -> None:
+    """Resolve duplicate-name disambiguation by selecting an existing customer."""
+    current_text = st.session_state.get("bva_command_text", "")
+    with closing(connect(db_path)) as cb_conn:
+        init_db(cb_conn)
+        st.session_state["bva_last_result"] = _run_selected_parser(
+            cb_conn,
+            current_text,
+            selected_customer_id=customer_id,
+        )
+
+
+def _on_create_new_customer(spoken_name: str, db_path: Path) -> None:
+    """Resolve duplicate-name disambiguation by creating a new pending customer (preview only)."""
+    current_text = st.session_state.get("bva_command_text", "")
+    note = st.session_state.get("bva_disambig_new_note", "").strip()
+    st.session_state["bva_disambig_new_note"] = ""
+    with closing(connect(db_path)) as cb_conn:
+        init_db(cb_conn)
+        st.session_state["bva_last_result"] = _run_selected_parser(
+            cb_conn,
+            current_text,
+            create_new_customer_name=spoken_name,
+            new_customer_phone=note or None,
+        )
+
+
+def _render_customer_disambiguation(
+    disambig: CustomerDisambiguation, db_path: Path
+) -> None:
+    """Render duplicate/existing customer disambiguation before generating final preview."""
+    with st.container(border=True):
+        st.warning(
+            f"Customer '{disambig.spoken_name}' already exists. "
+            "Choose an existing customer or create a new one:"
+        )
+        for cand in disambig.candidates:
+            note_part = f" | Note/Phone: {cand.phone}" if cand.phone else ""
+            label = (
+                f"Use existing #{cand.customer_id}: {cand.name}"
+                f"{note_part} (Balance: Rs {cand.balance})"
+            )
+            st.button(
+                label,
+                key=f"bva_disambig_exist_{cand.customer_id}",
+                on_click=_on_select_existing_customer,
+                args=(cand.customer_id, db_path),
+                use_container_width=True,
+            )
+
+        st.text_input(
+            "Optional phone / distinguishing note for new customer",
+            key="bva_disambig_new_note",
+            placeholder="e.g. 0300-1234567 or Dairy shop",
+        )
+        c_new, c_cancel = st.columns(2)
+        c_new.button(
+            f"Create new customer '{disambig.spoken_name}'",
+            type="primary",
+            key="bva_disambig_create_new_btn",
+            on_click=_on_create_new_customer,
+            args=(disambig.spoken_name, db_path),
+            use_container_width=True,
+        )
+        c_cancel.button(
+            "Cancel",
+            key="bva_disambig_cancel_btn",
+            on_click=_on_clear_last_result,
+            use_container_width=True,
+        )
+
+
 def _render_process_result(
     conn, store: ProposalStore, res: ProcessUIResult, db_path: Path
 ) -> None:
@@ -530,7 +629,14 @@ def _render_process_result(
         st.success(res.answer)
 
     _render_rewrite_summary(db_path)
-    handled_tokens = _render_unresolved_customer(conn, parsed, db_path)
+    if res.customer_disambiguation is not None:
+        _render_customer_disambiguation(res.customer_disambiguation, db_path)
+        return
+
+    if parsed.intent != "cash_sale":
+        handled_tokens = _render_unresolved_customer(conn, parsed, db_path)
+    else:
+        handled_tokens = set()
     current_cmd = st.session_state.get("bva_command_text", parsed.raw_text)
     _render_fuzzy_suggestions(
         conn, current_cmd, db_path, exclude_tokens=handled_tokens
@@ -543,7 +649,18 @@ def _render_process_result(
         prop = res.proposal
         with st.container(border=True):
             st.subheader("Invoice Preview — Confirm?")
-            customer_label = prop.customer_name or "Walk-in"
+            if prop.pending_customer_name:
+                note_suffix = (
+                    f" ({prop.pending_customer_phone})"
+                    if prop.pending_customer_phone
+                    else ""
+                )
+                customer_label = (
+                    f"{prop.pending_customer_name}{note_suffix} "
+                    "(new — added to Udhaar Khata on Confirm)"
+                )
+            else:
+                customer_label = prop.customer_name or "Walk-in"
             st.markdown(
                 f"**Customer:** {customer_label} &nbsp;|&nbsp; **Type:** `{prop.type}`"
             )
@@ -880,6 +997,7 @@ def render_app(db_path: Path | None = None) -> None:
 
     with closing(connect(resolved_db)) as conn:
         init_db(conn)
+        ensure_default_items_seeded(conn)
 
         action_msg = st.session_state.pop("bva_action_message", None)
         if action_msg is not None:
@@ -887,7 +1005,9 @@ def render_app(db_path: Path | None = None) -> None:
             getattr(st, level)(text)
 
         tab_cmd, tab_bal, tab_stock, tab_undo, tab_coll = st.tabs(
-            ["Voice Command", "Udhaar Khata", "Stock", "Undo", "Today's Collection"]
+            ["Voice Command", "Udhaar Khata", "Stock", "Undo", "Today's Collection"],
+            key="bva_active_tab",
+            on_change="rerun",
         )
 
         with tab_cmd:
@@ -1035,6 +1155,116 @@ def render_app(db_path: Path | None = None) -> None:
                     )
                 else:
                     st.info("No items found.")
+
+            with st.container(border=True):
+                st.subheader("Add New Item / Stock")
+                with st.form("bva_add_stock_form", clear_on_submit=True):
+                    c1, c2 = st.columns(2)
+                    new_name = c1.text_input("Item name", key="bva_stock_add_name")
+                    new_unit = c2.selectbox(
+                        "Unit",
+                        options=("kg", "litre", "packet", "piece"),
+                        key="bva_stock_add_unit",
+                    )
+                    c3, c4 = st.columns(2)
+                    new_price = c3.number_input(
+                        "Catalogue price (Rs)",
+                        min_value=0,
+                        step=1,
+                        value=0,
+                        key="bva_stock_add_price",
+                    )
+                    new_qty = c4.number_input(
+                        "Initial stock quantity",
+                        min_value=0.0,
+                        step=1.0,
+                        value=0.0,
+                        key="bva_stock_add_qty",
+                    )
+                    if st.form_submit_button(
+                        "Add Item", type="primary", use_container_width=True
+                    ):
+                        add_res = add_stock_item_ui(
+                            conn,
+                            name=new_name,
+                            unit=new_unit,
+                            price=int(new_price),
+                            stock=str(new_qty),
+                        )
+                        if add_res.ok:
+                            st.session_state["bva_action_message"] = (
+                                "success",
+                                add_res.message,
+                            )
+                            st.rerun()
+                        else:
+                            st.error(add_res.error or "Could not add item.")
+
+            all_stock_items = get_stock_view(conn)
+            if all_stock_items:
+                item_labels = {
+                    it.item_id: f"#{it.item_id} {it.name} ({it.stock} {it.unit}, Rs {it.price})"
+                    for it in all_stock_items
+                }
+                item_ids = list(item_labels.keys())
+
+                with st.container(border=True):
+                    st.subheader("Update Stock Quantity")
+                    upd_id = st.selectbox(
+                        "Select item to update",
+                        options=item_ids,
+                        format_func=lambda iid: item_labels[iid],
+                        key="bva_stock_update_item",
+                    )
+                    current_item = next(
+                        it for it in all_stock_items if it.item_id == upd_id
+                    )
+                    upd_qty = st.number_input(
+                        f"New stock quantity ({current_item.unit})",
+                        min_value=0.0,
+                        step=1.0,
+                        value=float(current_item.stock),
+                        key="bva_stock_update_qty",
+                    )
+                    if st.button(
+                        "Update Stock",
+                        key="bva_stock_update_btn",
+                        use_container_width=True,
+                    ):
+                        upd_res = update_stock_quantity_ui(
+                            conn, item_id=upd_id, new_stock=str(upd_qty)
+                        )
+                        if upd_res.ok:
+                            st.session_state["bva_action_message"] = (
+                                "success",
+                                upd_res.message,
+                            )
+                            st.rerun()
+                        else:
+                            st.error(upd_res.error or "Could not update stock.")
+
+                with st.container(border=True):
+                    st.subheader("Delete / Archive Stock Item")
+                    del_id = st.selectbox(
+                        "Select item to remove",
+                        options=item_ids,
+                        format_func=lambda iid: item_labels[iid],
+                        key="bva_stock_delete_item",
+                    )
+                    if st.button(
+                        "Delete / Archive Item",
+                        key="bva_stock_delete_btn",
+                        use_container_width=True,
+                    ):
+                        del_res = delete_stock_item_ui(conn, item_id=del_id)
+                        if del_res.ok:
+                            st.session_state["bva_action_message"] = (
+                                "info" if del_res.action == "archived" else "success",
+                                del_res.message,
+                            )
+                            st.rerun()
+                        else:
+                            st.error(del_res.error or "Could not remove item.")
 
         with tab_undo:
             with st.container(border=True):
