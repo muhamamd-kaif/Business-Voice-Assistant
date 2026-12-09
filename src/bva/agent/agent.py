@@ -381,6 +381,10 @@ def _tool_call_to_parsed(
             )
             missing.extend(cust_missing)
             questions.extend(cust_questions)
+        elif intent == "cash_sale" and args.customer_name is not None:
+            resolved_cash_cust, _, _ = _resolve_customer_slot(conn, args.customer_name, "")
+            if resolved_cash_cust.status in ("exact", "fuzzy") and resolved_cash_cust.match is not None:
+                customer_res = resolved_cash_cust
         elif args.customer_name is not None:
             customer_res, _, cust_questions = _resolve_customer_slot(
                 conn, args.customer_name, ""

@@ -9,14 +9,21 @@ from decimal import Decimal
 import pytest
 
 from bva.services import (
+    LineItemInput,
     NotFoundError,
     ValidationError,
     add_customer,
     add_item,
+    delete_or_archive_item,
+    find_exact_or_alias_customers,
     get_customer,
     get_customer_balance,
     get_item,
     get_item_stock,
+    get_transaction,
+    list_items,
+    record_cash_sale,
+    update_item_stock,
 )
 
 
@@ -89,3 +96,38 @@ def test_add_and_get_customer_with_zero_balance(db_conn: sqlite3.Connection) -> 
 
     with pytest.raises(NotFoundError):
         get_customer_balance(db_conn, 9999)
+
+
+def test_update_stock_and_delete_vs_archive_preserves_ledger_history(
+    db_conn: sqlite3.Connection,
+) -> None:
+    unused = add_item(db_conn, name="namak", unit="packet", price=60, stock=10)
+    used = add_item(db_conn, name="chawal", unit="kg", price=280, stock=20)
+
+    updated = update_item_stock(db_conn, used.id, Decimal("35.5"))
+    assert updated.stock == Decimal("35.5")
+
+    # Unused item can be hard-deleted
+    del_res = delete_or_archive_item(db_conn, unused.id)
+    assert del_res.action == "deleted"
+    with pytest.raises(NotFoundError):
+        get_item(db_conn, unused.id)
+
+    # Item with historical transaction_lines is archived (is_active=False), never hard-deleted
+    tx = record_cash_sale(
+        db_conn, lines=[LineItemInput(item_id=used.id, quantity=2)]
+    ).transaction
+    arch_res = delete_or_archive_item(db_conn, used.id)
+    assert arch_res.action == "archived"
+    assert arch_res.item.is_active is False
+
+    # Active catalogue hides archived item, while get_item and historical tx remain intact
+    assert all(it.id != used.id for it in list_items(db_conn))
+    assert any(it.id == used.id for it in list_items(db_conn, include_inactive=True))
+    assert get_transaction(db_conn, tx.id).lines[0].item_id == used.id
+
+    # Duplicate-name lookup finds multiple customers sharing the same name/alias
+    c1 = add_customer(db_conn, name="Ali", aliases=[], phone="0300-1")
+    c2 = add_customer(db_conn, name="Ali", aliases=[], phone="0300-2")
+    matches = find_exact_or_alias_customers(db_conn, "ali")
+    assert [c.id for c in matches] == [c1.id, c2.id]

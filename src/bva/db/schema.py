@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS items (
     unit TEXT NOT NULL,
     price INTEGER NOT NULL CHECK (typeof(price) = 'integer' AND price >= 0),
     stock NUMERIC NOT NULL DEFAULT 0 CHECK (stock >= 0),
-    reorder_level NUMERIC NOT NULL DEFAULT 0 CHECK (reorder_level >= 0)
+    reorder_level NUMERIC NOT NULL DEFAULT 0 CHECK (reorder_level >= 0),
+    is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS customers (
@@ -110,3 +111,12 @@ def init_db(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA journal_mode = WAL;")
     conn.executescript(SCHEMA_SQL)
+    cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(items);").fetchall()
+    }
+    if "is_active" not in cols:
+        conn.execute(
+            "ALTER TABLE items ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1 "
+            "CHECK (is_active IN (0, 1));"
+        )

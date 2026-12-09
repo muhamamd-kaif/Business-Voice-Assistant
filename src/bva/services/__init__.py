@@ -2,6 +2,7 @@
 
 from bva.services.customers import (
     add_customer,
+    find_exact_or_alias_customers,
     get_customer,
     get_customer_balance,
     list_customers,
@@ -19,11 +20,14 @@ from bva.services.exceptions import (
     ValidationError,
 )
 from bva.services.inventory import (
+    DeleteOrArchiveResult,
     add_item,
+    delete_or_archive_item,
     get_item,
     get_item_stock,
     list_items,
     search_items,
+    update_item_stock,
 )
 from bva.services.ledger import (
     get_transaction,
@@ -65,6 +69,7 @@ __all__ = [
     "ConfirmProposalResult",
     "Customer",
     "DailySummary",
+    "DeleteOrArchiveResult",
     "InsufficientStockError",
     "Item",
     "LedgerError",
@@ -89,6 +94,8 @@ __all__ = [
     "cancel_proposal",
     "confirm_proposal",
     "create_proposal",
+    "delete_or_archive_item",
+    "find_exact_or_alias_customers",
     "get_customer",
     "get_customer_balance",
     "get_customer_statement_csv",
@@ -108,4 +115,5 @@ __all__ = [
     "search_items",
     "undo_last_transaction",
     "undo_transaction",
+    "update_item_stock",
 ]

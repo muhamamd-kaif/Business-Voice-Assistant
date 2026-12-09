@@ -37,6 +37,7 @@ class Item:
     price: int
     stock: Decimal
     reorder_level: Decimal
+    is_active: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +134,8 @@ class Proposal:
     created_at: str
     expires_at: str
     transaction_id: int | None = None
+    pending_customer_name: str | None = None
+    pending_customer_phone: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

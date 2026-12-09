@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Sequence
+from dataclasses import dataclass
 from decimal import Decimal
+from typing import Literal
 
 from bva.db.connection import transaction
 from bva.services._helpers import (
@@ -23,6 +25,7 @@ from bva.services.types import Item, QuantityInput
 
 
 def _row_to_item(row: sqlite3.Row) -> Item:
+    is_active = bool(row["is_active"]) if "is_active" in row.keys() else True
     return Item(
         id=int(row["id"]),
         name=str(row["name"]),
@@ -31,6 +34,7 @@ def _row_to_item(row: sqlite3.Row) -> Item:
         price=int(row["price"]),
         stock=decimal_from_db(row["stock"]),
         reorder_level=decimal_from_db(row["reorder_level"]),
+        is_active=is_active,
     )
 
 
@@ -107,16 +111,103 @@ def get_item_stock(conn: sqlite3.Connection, item_id: int) -> Decimal:
     return decimal_from_db(row["stock"])
 
 
-def list_items(conn: sqlite3.Connection, query: str | None = None) -> list[Item]:
-    """List all items, optionally filtered by case-insensitive substring on name or aliases."""
-    rows = conn.execute("SELECT * FROM items ORDER BY id ASC;").fetchall()
+def list_items(
+    conn: sqlite3.Connection,
+    query: str | None = None,
+    *,
+    include_inactive: bool = False,
+) -> list[Item]:
+    """List items, optionally filtered by substring on name/aliases and active status."""
+    if include_inactive:
+        rows = conn.execute("SELECT * FROM items ORDER BY id ASC;").fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM items WHERE is_active = 1 ORDER BY id ASC;"
+        ).fetchall()
     items = [_row_to_item(row) for row in rows]
     if query is None or not query.strip():
         return items
     return [item for item in items if matches_substring(query, item.name, item.aliases)]
 
 
-def search_items(conn: sqlite3.Connection, query: str) -> list[Item]:
+def search_items(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    include_inactive: bool = False,
+) -> list[Item]:
     """Search items by case-insensitive substring match against name and aliases."""
     clean_query = require_non_empty_text(query, "query")
-    return list_items(conn, query=clean_query)
+    return list_items(conn, query=clean_query, include_inactive=include_inactive)
+
+
+def update_item_stock(
+    conn: sqlite3.Connection,
+    item_id: int,
+    new_stock: QuantityInput,
+) -> Item:
+    """Update an item's stock quantity (non-negative) and record a CATALOGUE_UPDATE_STOCK audit entry."""
+    valid_stock = parse_decimal(new_stock, "stock", allow_zero=True)
+    with transaction(conn):
+        existing = get_item(conn, item_id)
+        conn.execute(
+            "UPDATE items SET stock = ? WHERE id = ?;",
+            (decimal_to_db(valid_stock), item_id),
+        )
+        write_audit_log(
+            conn,
+            "CATALOGUE_UPDATE_STOCK",
+            {
+                "item_id": item_id,
+                "name": existing.name,
+                "old_stock": str(existing.stock),
+                "new_stock": str(valid_stock),
+            },
+        )
+        return get_item(conn, item_id)
+
+
+@dataclass(frozen=True, slots=True)
+class DeleteOrArchiveResult:
+    """Outcome of deleting an unused item or archiving an item referenced by history."""
+
+    action: Literal["deleted", "archived"]
+    item: Item
+
+
+def delete_or_archive_item(
+    conn: sqlite3.Connection,
+    item_id: int,
+) -> DeleteOrArchiveResult:
+    """Delete an unused item, or archive (is_active=0) if referenced by transaction_lines (Hard Rule 2)."""
+    with transaction(conn):
+        existing = get_item(conn, item_id)
+        has_history = (
+            conn.execute(
+                "SELECT 1 FROM transaction_lines WHERE item_id = ? LIMIT 1;",
+                (item_id,),
+            ).fetchone()
+            is not None
+        )
+        if has_history:
+            conn.execute(
+                "UPDATE items SET is_active = 0 WHERE id = ?;",
+                (item_id,),
+            )
+            write_audit_log(
+                conn,
+                "CATALOGUE_ARCHIVE_ITEM",
+                {"item_id": item_id, "name": existing.name},
+            )
+            return DeleteOrArchiveResult(
+                action="archived",
+                item=get_item(conn, item_id),
+            )
+
+        conn.execute("DELETE FROM items WHERE id = ?;", (item_id,))
+        write_audit_log(
+            conn,
+            "CATALOGUE_DELETE_ITEM",
+            {"item_id": item_id, "name": existing.name},
+        )
+        return DeleteOrArchiveResult(action="deleted", item=existing)

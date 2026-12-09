@@ -117,3 +117,18 @@ def search_customers(conn: sqlite3.Connection, query: str) -> list[Customer]:
     """Search customers by case-insensitive substring match against name and aliases."""
     clean_query = require_non_empty_text(query, "query")
     return list_customers(conn, query=clean_query)
+
+
+def find_exact_or_alias_customers(
+    conn: sqlite3.Connection, name: str
+) -> list[Customer]:
+    """Return all customers whose name or alias matches ``name`` (case-insensitive)."""
+    target = " ".join(name.strip().casefold().split())
+    if not target:
+        return []
+    matches: list[Customer] = []
+    for cust in list_customers(conn):
+        terms = {" ".join(t.strip().casefold().split()) for t in (cust.name, *cust.aliases) if t.strip()}
+        if target in terms:
+            matches.append(cust)
+    return matches

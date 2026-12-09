@@ -16,7 +16,7 @@ from bva.services._helpers import (
     parse_decimal,
     require_int_money,
 )
-from bva.services.customers import get_customer
+from bva.services.customers import add_customer, get_customer
 from bva.services.exceptions import (
     NotFoundError,
     ProposalExpiredError,
@@ -181,6 +181,7 @@ def _compute_preview(
     *,
     tx_type: str,
     customer_id: int | None,
+    pending_customer_name: str | None = None,
     sale_lines: Sequence[LineItemInput],
     purchase_lines: Sequence[PurchaseLineInput],
     amount: int | None,
@@ -190,9 +191,12 @@ def _compute_preview(
 
     customer_name: str | None = None
     if tx_type == "credit_sale":
-        if customer_id is None:
+        if customer_id is not None:
+            customer_name = get_customer(conn, customer_id).name
+        elif pending_customer_name and pending_customer_name.strip():
+            customer_name = pending_customer_name.strip()
+        else:
             raise ValidationError("credit_sale proposal requires customer_id.")
-        customer_name = get_customer(conn, customer_id).name
         if purchase_lines or amount is not None:
             raise ValidationError("credit_sale accepts sale lines only.")
         preview_lines, total_amount = _build_sale_preview(conn, sale_lines)
@@ -230,6 +234,8 @@ def create_proposal(
     *,
     tx_type: str,
     customer_id: int | None = None,
+    pending_customer_name: str | None = None,
+    pending_customer_phone: str | None = None,
     sale_lines: Sequence[LineItemInput] = (),
     purchase_lines: Sequence[PurchaseLineInput] = (),
     amount: int | None = None,
@@ -238,10 +244,25 @@ def create_proposal(
     """Validate inputs, price items from the catalogue, and store a pending proposal."""
     sale_tuple = tuple(sale_lines)
     purchase_tuple = tuple(purchase_lines)
+    clean_pending_name = (
+        pending_customer_name.strip()
+        if isinstance(pending_customer_name, str) and pending_customer_name.strip()
+        else None
+    )
+    clean_pending_phone = (
+        pending_customer_phone.strip()
+        if isinstance(pending_customer_phone, str) and pending_customer_phone.strip()
+        else None
+    )
+    if clean_pending_name is not None and customer_id is not None:
+        raise ValidationError(
+            "Cannot specify both customer_id and pending_customer_name."
+        )
     customer_name, preview_lines, total_amount = _compute_preview(
         conn,
         tx_type=tx_type,
         customer_id=customer_id,
+        pending_customer_name=clean_pending_name,
         sale_lines=sale_tuple,
         purchase_lines=purchase_tuple,
         amount=amount,
@@ -261,6 +282,8 @@ def create_proposal(
         created_at=now.isoformat(),
         expires_at=expires_at_dt.isoformat(),
         transaction_id=None,
+        pending_customer_name=clean_pending_name,
+        pending_customer_phone=clean_pending_phone,
     )
     store.put(
         _StoredProposal(
@@ -312,6 +335,7 @@ def confirm_proposal(
             conn,
             tx_type=proposal.type,
             customer_id=proposal.customer_id,
+            pending_customer_name=proposal.pending_customer_name,
             sale_lines=entry.sale_lines,
             purchase_lines=entry.purchase_lines,
             amount=entry.payment_amount,
@@ -332,11 +356,20 @@ def confirm_proposal(
             )
 
         confirmed_at = now.isoformat()
+        resolved_customer_id = proposal.customer_id
         if proposal.type == "credit_sale":
-            assert proposal.customer_id is not None
+            if resolved_customer_id is None:
+                if not proposal.pending_customer_name:
+                    raise ValidationError("credit_sale proposal requires customer_id.")
+                created_customer = add_customer(
+                    conn,
+                    name=proposal.pending_customer_name,
+                    phone=proposal.pending_customer_phone,
+                )
+                resolved_customer_id = created_customer.id
             tx_result = record_credit_sale(
                 conn,
-                customer_id=proposal.customer_id,
+                customer_id=resolved_customer_id,
                 lines=entry.sale_lines,
                 source_text=proposal.source_text,
                 confirmed_at=confirmed_at,
@@ -345,15 +378,15 @@ def confirm_proposal(
             tx_result = record_cash_sale(
                 conn,
                 lines=entry.sale_lines,
-                customer_id=proposal.customer_id,
+                customer_id=resolved_customer_id,
                 source_text=proposal.source_text,
                 confirmed_at=confirmed_at,
             )
         elif proposal.type == "payment_received":
-            assert proposal.customer_id is not None and entry.payment_amount is not None
+            assert resolved_customer_id is not None and entry.payment_amount is not None
             tx_result = record_payment(
                 conn,
-                customer_id=proposal.customer_id,
+                customer_id=resolved_customer_id,
                 amount=entry.payment_amount,
                 source_text=proposal.source_text,
                 confirmed_at=confirmed_at,
@@ -368,6 +401,7 @@ def confirm_proposal(
 
         confirmed_proposal = replace(
             proposal,
+            customer_id=resolved_customer_id,
             status="confirmed",
             transaction_id=tx_result.transaction.id,
         )

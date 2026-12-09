@@ -106,6 +106,21 @@ SAMPLE_CUSTOMERS = [
 ]
 
 
+def seed_items_only(db_path: Path) -> int:
+    """Initialize db_path and insert missing sample items only (no customers or transactions)."""
+    with closing(connect(db_path)) as conn:
+        init_db(conn)
+        existing_items = {
+            item.name.casefold() for item in list_items(conn, include_inactive=True)
+        }
+        items_added = 0
+        for item in SAMPLE_ITEMS:
+            if item["name"].casefold() not in existing_items:
+                add_item(conn, **item)
+                items_added += 1
+    return items_added
+
+
 def seed_database(db_path: Path) -> tuple[int, int]:
     """Initialize db_path and insert missing sample items and synthetic customers."""
     with closing(connect(db_path)) as conn:

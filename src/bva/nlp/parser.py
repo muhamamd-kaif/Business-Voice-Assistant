@@ -939,6 +939,10 @@ def _parse_sale(
         )
         missing.extend(cust_missing)
         questions.extend(cust_questions)
+    elif intent == "cash_sale" and customer_name is not None:
+        resolved_cash_cust = resolve_customer(conn, customer_name)
+        if resolved_cash_cust.status in ("exact", "fuzzy") and resolved_cash_cust.match is not None:
+            customer_res = resolved_cash_cust
     elif customer_name is not None:
         customer_res, _, cust_questions = _resolve_customer_slot(
             conn,
@@ -1057,8 +1061,18 @@ def proposal_from_parsed(
     conn: sqlite3.Connection,
     store: ProposalStore,
     parsed: ParsedCommand,
+    *,
+    allow_new_customer: bool = False,
+    force_new_customer: bool = False,
+    selected_customer_id: int | None = None,
+    pending_customer_name: str | None = None,
+    pending_customer_phone: str | None = None,
 ) -> Proposal:
     """Convert a fully resolved write-intent ParsedCommand into a Phase 2 Proposal (preview only)."""
+    if force_new_customer and selected_customer_id is not None:
+        raise ValidationError(
+            "Cannot combine force_new_customer with selected_customer_id."
+        )
     if not parsed.understood or parsed.intent == "unknown":
         raise ValidationError(
             parsed.questions[0]
@@ -1076,7 +1090,8 @@ def proposal_from_parsed(
             f"Intent {parsed.intent!r} is read-only/non-proposal and cannot create a transaction proposal."
         )
 
-    if not parsed.is_ready:
+    non_customer_missing = [m for m in parsed.missing_slots if m != "customer"]
+    if non_customer_missing:
         reason = (
             parsed.questions[0]
             if parsed.questions
@@ -1084,11 +1099,34 @@ def proposal_from_parsed(
         )
         raise ValidationError(reason)
 
-    customer_id = (
-        parsed.customer_resolution.match.id
-        if parsed.customer_resolution and parsed.customer_resolution.match
-        else None
-    )
+    customer_id: int | None = selected_customer_id
+    if (
+        customer_id is None
+        and not force_new_customer
+        and parsed.customer_resolution
+        and parsed.customer_resolution.match
+    ):
+        customer_id = parsed.customer_resolution.match.id
+
+    pending_name: str | None = None
+    if parsed.intent == "credit_sale" and customer_id is None:
+        candidate_name = (pending_customer_name or parsed.customer_name or "").strip()
+        if allow_new_customer and candidate_name:
+            pending_name = candidate_name
+        elif not parsed.is_ready:
+            reason = (
+                parsed.questions[0]
+                if parsed.questions
+                else f"Missing or ambiguous slots: {', '.join(parsed.missing_slots)}."
+            )
+            raise ValidationError(reason)
+    elif not parsed.is_ready and selected_customer_id is None:
+        reason = (
+            parsed.questions[0]
+            if parsed.questions
+            else f"Missing or ambiguous slots: {', '.join(parsed.missing_slots)}."
+        )
+        raise ValidationError(reason)
 
     if parsed.intent in ("credit_sale", "cash_sale"):
         sale_lines = [
@@ -1103,6 +1141,8 @@ def proposal_from_parsed(
             store,
             tx_type=parsed.intent,
             customer_id=customer_id,
+            pending_customer_name=pending_name,
+            pending_customer_phone=pending_customer_phone if pending_name else None,
             sale_lines=sale_lines,
             source_text=parsed.raw_text,
         )
