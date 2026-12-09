@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -36,6 +37,7 @@ from bva.ui.handlers import (
     cancel_ui_undo,
     confirm_ui_proposal,
     confirm_ui_undo,
+    decode_recorded_audio_payload,
     execute_undo,
     find_fuzzy_suggestions,
     get_balances_view,
@@ -1234,3 +1236,87 @@ def test_rewrite_command_live_step1_raw_json_regression_and_doodh_litre_question
     assert res_doodh.changes == ()
     parsed_doodh = parse_command_hybrid(ui_conn, res_doodh.corrected_text)
     assert any("litre" in q.lower() for q in parsed_doodh.questions)
+
+
+def test_rewrite_command_kg_chawal_reverts_litre_to_kg(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    fake = FakeLLMClient(
+        default_response={
+            "corrected_text": "Ali ko 2 litre chawal dena",
+            "unknown_words": [],
+        }
+    )
+    res = rewrite_command(ui_conn, fake, "Ali ko 2 kg chawal dena")
+    assert res.error is None
+    assert res.corrected_text == "Ali ko 2 kg chawal dena"
+    assert ("litre", "kg", "catalogue se match nahi") in [
+        (c.from_word, c.to_word, c.reason) for c in res.changes
+    ]
+
+
+def test_decode_recorded_audio_payload_valid_mimes_and_invalid_inputs_never_raise() -> None:
+    sample_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt fake-audio-payload"
+    b64_audio = base64.b64encode(sample_bytes).decode("ascii")
+
+    # 1. Valid .webm (plain and with ;codecs=opus), .ogg (plain and with ;codecs=opus), and .wav
+    for mime, expected_filename, expected_mime in (
+        ("audio/webm", "recording.webm", "audio/webm"),
+        ("audio/webm;codecs=opus", "recording.webm", "audio/webm"),
+        ("AUDIO/WEBM; codecs=opus", "recording.webm", "audio/webm"),
+        ("audio/ogg", "recording.ogg", "audio/ogg"),
+        ("audio/ogg;codecs=opus", "recording.ogg", "audio/ogg"),
+        ("audio/wav", "recording.wav", "audio/wav"),
+        ("audio/x-wav", "recording.wav", "audio/x-wav"),
+    ):
+        decoded = decode_recorded_audio_payload(
+            {"audio_b64": b64_audio, "mime_type": mime, "duration": 3.45}
+        )
+        assert decoded.ok is True
+        assert decoded.error is None
+        assert decoded.audio_bytes == sample_bytes
+        assert decoded.filename == expected_filename
+        assert decoded.mime_type == expected_mime
+        assert decoded.duration == 3.45
+
+    # Data URL prefix also decodes cleanly
+    decoded_data_url = decode_recorded_audio_payload(
+        {
+            "audio_b64": f"data:audio/webm;codecs=opus;base64,{b64_audio}",
+            "mime_type": "audio/webm;codecs=opus",
+            "duration": 1.2,
+        }
+    )
+    assert decoded_data_url.ok is True
+    assert decoded_data_url.audio_bytes == sample_bytes
+    assert decoded_data_url.filename == "recording.webm"
+
+    # 2. Empty and invalid payloads return ok=False and never raise
+    invalid_cases = (
+        None,
+        "",
+        123,
+        [],
+        {},
+        {"audio_b64": "", "mime_type": "audio/webm", "duration": 1.0},
+        {
+            "audio_b64": base64.b64encode(b"").decode("ascii"),
+            "mime_type": "audio/webm",
+            "duration": 1.0,
+        },
+        {"audio_b64": "!!!not-valid-base64!!!", "mime_type": "audio/webm", "duration": 1.0},
+        {"audio_b64": b64_audio, "mime_type": "", "duration": 1.0},
+        {"audio_b64": b64_audio, "mime_type": None, "duration": 1.0},
+        {"audio_b64": b64_audio, "mime_type": "video/mp4", "duration": 1.0},
+        {"audio_b64": b64_audio, "mime_type": "text/plain", "duration": 1.0},
+        {"audio_b64": b64_audio, "mime_type": "audio/webm", "duration": -1.0},
+        {"audio_b64": b64_audio, "mime_type": "audio/webm", "duration": float("nan")},
+        {"audio_b64": b64_audio, "mime_type": "audio/webm", "duration": "bad"},
+        {"audio_b64": b64_audio, "mime_type": "audio/webm", "duration": True},
+    )
+    for bad_payload in invalid_cases:
+        res = decode_recorded_audio_payload(bad_payload)
+        assert res.ok is False
+        assert res.audio_bytes == b""
+        assert res.filename == ""
+        assert res.error is not None and len(res.error) > 0

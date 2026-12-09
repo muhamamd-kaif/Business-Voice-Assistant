@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import math
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -56,6 +58,18 @@ class TranscribeUIResult:
 
     ok: bool
     transcript: str = ""
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DecodedAudioPayload:
+    """Validated audio bytes and filename decoded from the browser mic recorder component."""
+
+    ok: bool
+    audio_bytes: bytes = b""
+    filename: str = ""
+    mime_type: str = ""
+    duration: float = 0.0
     error: str | None = None
 
 
@@ -1167,20 +1181,27 @@ def rewrite_command(
                                 reason="catalogue se match nahi",
                             )
                         )
-                elif tok_cf in catalogue_names or tok_cf in _FUZZY_STOPWORDS:
-                    validated_changes.append(
-                        RewriteChange(from_word="(none)", to_word=tok, reason="catalogue match")
-                    )
                 else:
-                    # Check if inserted token completes a multi-word catalogue name/alias with adjacent tokens
-                    left_ctx = corr_tokens[j1 - 1].group(0).casefold() if j1 > 0 else ""
-                    right_ctx = (
-                        corr_tokens[j2].group(0).casefold() if j2 < len(corr_tokens) else ""
-                    )
-                    if (
-                        (left_ctx and f"{left_ctx} {tok_cf}" in catalogue_names)
-                        or (right_ctx and f"{tok_cf} {right_ctx}" in catalogue_names)
-                    ):
+                    # Prefer completing a multi-word catalogue name/alias with adjacent tokens
+                    left_tok = corr_tokens[j1 - 1].group(0) if j1 > 0 else ""
+                    right_tok = corr_tokens[j2].group(0) if j2 < len(corr_tokens) else ""
+                    if left_tok and f"{left_tok.casefold()} {tok_cf}" in catalogue_names:
+                        validated_changes.append(
+                            RewriteChange(
+                                from_word=left_tok,
+                                to_word=f"{left_tok} {tok}",
+                                reason="catalogue match",
+                            )
+                        )
+                    elif right_tok and f"{tok_cf} {right_tok.casefold()}" in catalogue_names:
+                        validated_changes.append(
+                            RewriteChange(
+                                from_word=right_tok,
+                                to_word=f"{tok} {right_tok}",
+                                reason="catalogue match",
+                            )
+                        )
+                    elif tok_cf in catalogue_names or tok_cf in _FUZZY_STOPWORDS:
                         validated_changes.append(
                             RewriteChange(from_word="(none)", to_word=tok, reason="catalogue match")
                         )
@@ -1233,13 +1254,19 @@ def rewrite_command(
                         corrected, corr_m.start(), corr_m.end(), items
                     )
                     if matched_item is not None:
-                        validated_changes.append(
-                            RewriteChange(
-                                from_word=orig_w,
-                                to_word=corr_w,
-                                reason=f"catalogue unit for {matched_item}",
+                        if (
+                            _canonical_unit(orig_w) == _canonical_unit(corr_w)
+                            and orig_w.casefold() == (_canonical_unit(orig_w) or "").casefold()
+                        ):
+                            text_edits.append((corr_m.start(), corr_m.end(), orig_w))
+                        else:
+                            validated_changes.append(
+                                RewriteChange(
+                                    from_word=orig_w,
+                                    to_word=corr_w,
+                                    reason=f"catalogue unit for {matched_item}",
+                                )
                             )
-                        )
                     else:
                         text_edits.append((corr_m.start(), corr_m.end(), orig_w))
                         validated_changes.append(
@@ -1360,6 +1387,88 @@ def _format_readonly_answer(
         )
 
     return None
+
+
+_AUDIO_MIME_TO_EXT: dict[str, str] = {
+    "audio/webm": ".webm",
+    "audio/ogg": ".ogg",
+    "audio/wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/x-wav": ".wav",
+}
+
+
+def decode_recorded_audio_payload(payload: Any) -> DecodedAudioPayload:
+    """Decode a browser mic-recorder dict (base64 audio, mime type, duration) without raising."""
+    if not isinstance(payload, Mapping):
+        return DecodedAudioPayload(
+            ok=False, error="Invalid audio payload: expected a mapping."
+        )
+
+    raw_b64: Any = None
+    for key in ("audio_b64", "audio", "base64"):
+        if key in payload:
+            raw_b64 = payload.get(key)
+            break
+
+    if not isinstance(raw_b64, str) or not raw_b64.strip():
+        return DecodedAudioPayload(ok=False, error="Recorded audio data is empty.")
+
+    b64_str = raw_b64.strip()
+    if b64_str.startswith("data:"):
+        comma_idx = b64_str.find(",")
+        if comma_idx < 0:
+            return DecodedAudioPayload(ok=False, error="Invalid data URL in audio payload.")
+        b64_str = b64_str[comma_idx + 1 :].strip()
+        if not b64_str:
+            return DecodedAudioPayload(ok=False, error="Recorded audio data is empty.")
+
+    raw_mime = payload.get("mime_type") if "mime_type" in payload else payload.get("mime")
+    if not isinstance(raw_mime, str) or not raw_mime.strip():
+        return DecodedAudioPayload(ok=False, error="Missing audio mime type.")
+
+    base_mime = raw_mime.split(";", 1)[0].strip().casefold()
+    ext = _AUDIO_MIME_TO_EXT.get(base_mime)
+    if ext is None:
+        return DecodedAudioPayload(
+            ok=False, error=f"Unsupported audio mime type: {raw_mime!r}."
+        )
+
+    try:
+        audio_bytes = base64.b64decode(b64_str, validate=True)
+    except Exception:
+        return DecodedAudioPayload(ok=False, error="Invalid base64 audio data.")
+
+    if not audio_bytes:
+        return DecodedAudioPayload(ok=False, error="Recorded audio data is empty.")
+
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        return DecodedAudioPayload(
+            ok=False,
+            error=f"Audio file exceeds {MAX_AUDIO_BYTES // (1024 * 1024)} MB limit.",
+        )
+
+    raw_duration = payload.get("duration", 0.0)
+    if raw_duration is None:
+        duration = 0.0
+    elif isinstance(raw_duration, bool):
+        return DecodedAudioPayload(ok=False, error="Invalid audio duration.")
+    else:
+        try:
+            duration = float(raw_duration)
+        except (TypeError, ValueError):
+            return DecodedAudioPayload(ok=False, error="Invalid audio duration.")
+        if not math.isfinite(duration) or duration < 0.0:
+            return DecodedAudioPayload(ok=False, error="Invalid audio duration.")
+
+    return DecodedAudioPayload(
+        ok=True,
+        audio_bytes=audio_bytes,
+        filename=f"recording{ext}",
+        mime_type=base_mime,
+        duration=duration,
+        error=None,
+    )
 
 
 def transcribe_audio(

@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BVA Mic Recorder</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    html, body, button {
+      margin: 0;
+      padding: 0;
+      background: transparent;
+      font-family: Inter, "Segoe UI", system-ui, sans-serif;
+      color: #1E293B;
+      overflow: hidden;
+    }
+    .mic-root {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 14px 12px 10px 12px;
+      text-align: center;
+    }
+    .mic-btn-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin: 6px 0 10px 0;
+    }
+    .mic-btn {
+      width: 140px;
+      height: 140px;
+      border-radius: 50%;
+      border: none;
+      background: #5271FF;
+      color: #FFFFFF;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 10px 26px rgba(82, 113, 255, 0.32);
+      transition: transform 0.16s ease, background-color 0.2s ease, box-shadow 0.2s ease;
+      outline: none;
+    }
+    .mic-btn:hover {
+      background: #405EE8;
+      transform: translateY(-1px);
+      box-shadow: 0 12px 28px rgba(82, 113, 255, 0.40);
+    }
+    .mic-btn:focus-visible {
+      box-shadow: 0 0 0 4px rgba(82, 113, 255, 0.28), 0 10px 26px rgba(82, 113, 255, 0.32);
+    }
+    .mic-btn.recording {
+      background: #E53935;
+      box-shadow: 0 10px 26px rgba(229, 57, 53, 0.36);
+      animation: bvaPulse 1.35s infinite ease-in-out;
+    }
+    .mic-btn.recording:hover {
+      background: #D32F2F;
+    }
+    @keyframes bvaPulse {
+      0% {
+        box-shadow: 0 0 0 0 rgba(229, 57, 53, 0.48), 0 10px 24px rgba(229, 57, 53, 0.32);
+        transform: scale(1);
+      }
+      60% {
+        box-shadow: 0 0 0 18px rgba(229, 57, 53, 0), 0 12px 28px rgba(229, 57, 53, 0.36);
+        transform: scale(1.03);
+      }
+      100% {
+        box-shadow: 0 0 0 0 rgba(229, 57, 53, 0), 0 10px 24px rgba(229, 57, 53, 0.32);
+        transform: scale(1);
+      }
+    }
+    .mic-icon {
+      width: 54px;
+      height: 54px;
+      fill: currentColor;
+      pointer-events: none;
+    }
+    .timer {
+      font-size: 1.05rem;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: #334155;
+      min-height: 1.4rem;
+      margin: 2px 0;
+    }
+    .timer.active {
+      color: #E53935;
+    }
+    .hint {
+      font-size: 0.86rem;
+      color: #64748B;
+      margin: 2px 0 6px 0;
+    }
+    .player-wrap {
+      width: 100%;
+      max-width: 420px;
+      margin-top: 8px;
+      display: none;
+    }
+    .player-wrap.visible {
+      display: block;
+    }
+    .player-wrap audio {
+      width: 100%;
+      height: 40px;
+      border-radius: 10px;
+    }
+    .error-msg {
+      display: none;
+      margin-top: 8px;
+      max-width: 440px;
+      padding: 9px 13px;
+      border-radius: 10px;
+      background: #FEF2F2;
+      border: 1px solid #FECACA;
+      color: #B91C1C;
+      font-size: 0.86rem;
+      line-height: 1.4;
+    }
+    .error-msg.visible {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <div class="mic-root" id="micRoot">
+    <div class="mic-btn-wrap">
+      <button
+        type="button"
+        id="micBtn"
+        class="mic-btn"
+        aria-label="Start or stop voice recording"
+        title="Press to record, press again to stop"
+      >
+        <svg class="mic-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a1 1 0 1 1 2 0 7 7 0 0 1-6 6.92V20h2a1 1 0 1 1 0 2H9a1 1 0 1 1 0-2h2v-2.08A7 7 0 0 1 5 11a1 1 0 1 1 2 0 5 5 0 0 0 10 0z"/>
+        </svg>
+      </button>
+    </div>
+    <div id="timerDisplay" class="timer">00:00</div>
+    <div id="hintText" class="hint">Press to start recording, press again to stop.</div>
+    <div id="playerWrap" class="player-wrap">
+      <audio id="audioPlayer" controls preload="metadata"></audio>
+    </div>
+    <div id="errorBox" class="error-msg" role="alert"></div>
+  </div>
+
+  <script>
+    (function () {
+      var PERMISSION_MSG = "Microphone access was denied. Please allow the microphone in your browser settings.";
+      var IDLE_HINT = "Press to start recording, press again to stop.";
+      var REC_HINT = "Recording in progress... press again to stop.";
+
+      var rootEl = document.getElementById("micRoot");
+      var micBtn = document.getElementById("micBtn");
+      var timerEl = document.getElementById("timerDisplay");
+      var hintEl = document.getElementById("hintText");
+      var playerWrap = document.getElementById("playerWrap");
+      var audioPlayer = document.getElementById("audioPlayer");
+      var errorBox = document.getElementById("errorBox");
+
+      var streamlitReady = false;
+      var mediaRecorder = null;
+      var activeStream = null;
+      var chunks = [];
+      var startTimeMs = 0;
+      var timerInterval = null;
+      var currentObjectUrl = null;
+      var chosenMime = "";
+
+      function postToStreamlit(type, extra) {
+        var msg = { isStreamlitMessage: true, type: type };
+        if (extra) {
+          for (var k in extra) {
+            if (Object.prototype.hasOwnProperty.call(extra, k)) {
+              msg[k] = extra[k];
+            }
+          }
+        }
+        window.parent.postMessage(msg, "*");
+      }
+
+      function updateFrameHeight() {
+        if (!streamlitReady) {
+          return;
+        }
+        var h = Math.ceil(rootEl.getBoundingClientRect().height) + 8;
+        postToStreamlit("streamlit:setFrameHeight", { height: h });
+      }
+
+      function formatMmSs(totalSeconds) {
+        var secs = Math.max(0, Math.floor(totalSeconds));
+        var mm = String(Math.floor(secs / 60)).padStart(2, "0");
+        var ss = String(secs % 60).padStart(2, "0");
+        return mm + ":" + ss;
+      }
+
+      function showError(text) {
+        errorBox.textContent = text;
+        errorBox.classList.add("visible");
+        updateFrameHeight();
+      }
+
+      function clearError() {
+        errorBox.textContent = "";
+        errorBox.classList.remove("visible");
+      }
+
+      function selectSupportedMime() {
+        if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
+          return "";
+        }
+        var candidates = [
+          "audio/webm;codecs=opus",
+          "audio/webm",
+          "audio/ogg;codecs=opus",
+          "audio/ogg",
+          "audio/wav"
+        ];
+        for (var i = 0; i < candidates.length; i++) {
+          if (MediaRecorder.isTypeSupported(candidates[i])) {
+            return candidates[i];
+          }
+        }
+        return "";
+      }
+
+      function stopStreamTracks() {
+        if (activeStream) {
+          var tracks = activeStream.getTracks();
+          for (var i = 0; i < tracks.length; i++) {
+            tracks[i].stop();
+          }
+          activeStream = null;
+        }
+      }
+
+      function clearTimer() {
+        if (timerInterval !== null) {
+          clearInterval(timerInterval);
+          timerInterval = null;
+        }
+      }
+
+      function setRecordingUI(isRecording) {
+        if (isRecording) {
+          micBtn.classList.add("recording");
+          timerEl.classList.add("active");
+          hintEl.textContent = REC_HINT;
+        } else {
+          micBtn.classList.remove("recording");
+          timerEl.classList.remove("active");
+          hintEl.textContent = IDLE_HINT;
+        }
+        updateFrameHeight();
+      }
+
+      function startRecording() {
+        clearError();
+        if (
+          !navigator.mediaDevices ||
+          typeof navigator.mediaDevices.getUserMedia !== "function" ||
+          typeof window.MediaRecorder === "undefined"
+        ) {
+          showError(PERMISSION_MSG);
+          return;
+        }
+
+        navigator.mediaDevices
+          .getUserMedia({ audio: true })
+          .then(function (stream) {
+            activeStream = stream;
+            chunks = [];
+            chosenMime = selectSupportedMime();
+            try {
+              mediaRecorder = chosenMime
+                ? new MediaRecorder(stream, { mimeType: chosenMime })
+                : new MediaRecorder(stream);
+            } catch (err) {
+              mediaRecorder = new MediaRecorder(stream);
+            }
+
+            var actualMime = mediaRecorder.mimeType || chosenMime || "audio/webm";
+            startTimeMs = Date.now();
+            timerEl.textContent = "00:00";
+            setRecordingUI(true);
+
+            clearTimer();
+            timerInterval = setInterval(function () {
+              var elapsed = (Date.now() - startTimeMs) / 1000;
+              timerEl.textContent = formatMmSs(elapsed);
+            }, 250);
+
+            mediaRecorder.ondataavailable = function (ev) {
+              if (ev.data && ev.data.size > 0) {
+                chunks.push(ev.data);
+              }
+            };
+
+            mediaRecorder.onerror = function () {
+              clearTimer();
+              setRecordingUI(false);
+              stopStreamTracks();
+              showError(PERMISSION_MSG);
+            };
+
+            mediaRecorder.onstop = function () {
+              var durationSec = Math.max(0, Math.round(((Date.now() - startTimeMs) / 1000) * 100) / 100);
+              clearTimer();
+              timerEl.textContent = formatMmSs(durationSec);
+              setRecordingUI(false);
+              stopStreamTracks();
+
+              var finalMime = (mediaRecorder && mediaRecorder.mimeType) || actualMime || "audio/webm";
+              var blob = new Blob(chunks, { type: finalMime });
+              chunks = [];
+
+              if (blob.size === 0) {
+                return;
+              }
+
+              if (currentObjectUrl) {
+                URL.revokeObjectURL(currentObjectUrl);
+              }
+              currentObjectUrl = URL.createObjectURL(blob);
+              audioPlayer.src = currentObjectUrl;
+              playerWrap.classList.add("visible");
+              updateFrameHeight();
+
+              var reader = new FileReader();
+              reader.onloadend = function () {
+                var dataUrl = typeof reader.result === "string" ? reader.result : "";
+                var commaIdx = dataUrl.indexOf(",");
+                var b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+                if (b64) {
+                  postToStreamlit("streamlit:setComponentValue", {
+                    value: {
+                      audio_b64: b64,
+                      mime_type: finalMime,
+                      duration: durationSec
+                    },
+                    dataType: "json"
+                  });
+                }
+              };
+              reader.readAsDataURL(blob);
+            };
+
+            mediaRecorder.start();
+          })
+          .catch(function () {
+            clearTimer();
+            setRecordingUI(false);
+            stopStreamTracks();
+            showError(PERMISSION_MSG);
+          });
+      }
+
+      function stopRecording() {
+        if (mediaRecorder && mediaRecorder.state !== "inactive") {
+          mediaRecorder.stop();
+        }
+      }
+
+      micBtn.addEventListener("click", function () {
+        if (mediaRecorder && mediaRecorder.state === "recording") {
+          stopRecording();
+        } else {
+          startRecording();
+        }
+      });
+
+      window.addEventListener("message", function (event) {
+        if (!event.data || event.data.type !== "streamlit:render") {
+          return;
+        }
+        streamlitReady = true;
+        micBtn.disabled = Boolean(event.data.disabled);
+        updateFrameHeight();
+      });
+
+      window.addEventListener("resize", updateFrameHeight);
+
+      postToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+    })();
+  </script>
+</body>
+</html>

@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from bva.asr import ASRError, GroqWhisperTranscriber, Transcriber
 from bva.db import connect, init_db
@@ -30,6 +31,7 @@ from bva.ui.handlers import (
     cancel_ui_undo,
     confirm_ui_proposal,
     confirm_ui_undo,
+    decode_recorded_audio_payload,
     execute_undo,
     find_fuzzy_suggestions,
     get_balances_view,
@@ -47,6 +49,13 @@ from bva.ui.handlers import (
 
 def _get_store() -> ProposalStore:
     return SHARED_PROPOSAL_STORE
+
+
+_MIC_COMPONENT_DIR = Path(__file__).resolve().parent / "components" / "mic_recorder"
+_bva_mic_recorder = components.declare_component(
+    "bva_mic_recorder",
+    path=str(_MIC_COMPONENT_DIR),
+)
 
 
 def _get_undo_store() -> UndoProposalStore:
@@ -216,12 +225,12 @@ def _render_llm_corrections(command_text: str, db_path: Path) -> None:
         pair_key = (from_word.casefold(), to_word.casefold())
         if pair_key in dismissed:
             continue
-        st.info(f"'{from_word}' ko '{to_word}' samjha?")
+        st.info(f"Did you mean '{to_word}' instead of '{from_word}'?")
         if reason:
             st.caption(reason)
         c_yes, c_no = st.columns(2)
         c_yes.button(
-            "Haan, badlo",
+            "Yes, replace",
             type="primary",
             key=f"bva_llm_corr_yes_{idx}_{pair_key[0]}_{pair_key[1]}",
             on_click=_on_apply_suggestion,
@@ -229,7 +238,7 @@ def _render_llm_corrections(command_text: str, db_path: Path) -> None:
             use_container_width=True,
         )
         c_no.button(
-            "Nahi",
+            "No",
             key=f"bva_llm_corr_no_{idx}_{pair_key[0]}_{pair_key[1]}",
             on_click=_on_dismiss_llm_correction,
             args=(cmd_key, from_word, to_word),
@@ -283,10 +292,10 @@ def _render_single_suggestion(
 
     if len(suggestion.candidates) == 1:
         cand = suggestion.candidates[0]
-        st.info(f"**{kind_label}:** '{target}' ko '{cand}' samjha?")
+        st.info(f"**{kind_label}:** Did you mean '{cand}' instead of '{target}'?")
         c_yes, c_no = st.columns(2)
         c_yes.button(
-            "Haan, badlo",
+            "Yes, replace",
             type="primary",
             key=f"{key_prefix}_yes",
             on_click=_on_apply_suggestion,
@@ -294,14 +303,14 @@ def _render_single_suggestion(
             use_container_width=True,
         )
         c_no.button(
-            "Nahi",
+            "No",
             key=f"{key_prefix}_no",
             on_click=_on_dismiss_suggestion,
             args=(dismiss_key,),
             use_container_width=True,
         )
     else:
-        st.info(f"**{kind_label} — Kaunsa?** ('{target}')")
+        st.info(f"**{kind_label} — Which one?** ('{target}')")
         cols = st.columns(len(suggestion.candidates) + 1)
         for c_idx, cand in enumerate(suggestion.candidates):
             cols[c_idx].button(
@@ -331,7 +340,7 @@ def _render_unresolved_customer(
         return set()
 
     unresolved_name = parsed.customer_name
-    st.warning(f"Customer '{unresolved_name}' record mein nahi mila")
+    st.warning(f"Customer '{unresolved_name}' not found in records")
 
     dismissed: set[str] = set(st.session_state.get("bva_dismissed_suggestions", set()))
     cust_suggestions = [
@@ -356,7 +365,7 @@ def _render_unresolved_customer(
         label_visibility="collapsed",
     )
     c_btn.button(
-        "Badlo",
+        "Replace",
         key="bva_customer_correction_btn",
         on_click=_on_replace_customer,
         args=(unresolved_name, db_path),
@@ -409,7 +418,7 @@ def _render_questions(conn, parsed: ParsedCommand, db_path: Path) -> None:
         if is_payment_q:
             c_udhaar, c_cash, c_cancel = st.columns(3)
             c_udhaar.button(
-                "Udhaar",
+                "Credit",
                 type="primary",
                 key=f"bva_qa_udhaar_{idx}",
                 on_click=_on_quick_answer,
@@ -494,14 +503,14 @@ def _render_rewrite_summary(db_path: Path) -> None:
                 reason_part = f" — {ch.reason}" if ch.reason else ""
                 st.write(f"- `{ch.from_word}` → `{ch.to_word}`{reason_part}")
             st.button(
-                "Asli text wapas lao",
+                "Restore original text",
                 key="bva_restore_original_btn",
                 on_click=_on_restore_original_text,
                 args=(rewrite_res.original_text, db_path),
             )
 
     for word in rewrite_res.unknown_words:
-        st.warning(f"'{word}' — catalogue mein nahi")
+        st.warning(f"'{word}' — not in catalogue")
 
 
 def _render_process_result(
@@ -533,7 +542,7 @@ def _render_process_result(
     if res.proposal is not None and res.proposal.status == "pending":
         prop = res.proposal
         with st.container(border=True):
-            st.subheader("Invoice Preview — Sahi hai?")
+            st.subheader("Invoice Preview — Confirm?")
             customer_label = prop.customer_name or "Walk-in"
             st.markdown(
                 f"**Customer:** {customer_label} &nbsp;|&nbsp; **Type:** `{prop.type}`"
@@ -555,7 +564,7 @@ def _render_process_result(
 
             c_confirm, c_cancel = st.columns(2)
             if c_confirm.button(
-                "Haan, confirm",
+                "Confirm",
                 type="primary",
                 key="bva_confirm_btn",
                 use_container_width=True,
@@ -597,13 +606,13 @@ def _render_process_result(
     if res.undo_proposal is not None and res.undo_proposal.status == "pending":
         undo_prop = res.undo_proposal
         with st.container(border=True):
-            st.subheader("Undo Preview — Sahi hai?")
+            st.subheader("Undo Preview — Confirm?")
             st.write(
                 "Reverse the last non-reversed transaction via an append-only reversal."
             )
             u_confirm, u_cancel = st.columns(2)
             if u_confirm.button(
-                "Haan, confirm undo",
+                "Confirm Undo",
                 type="primary",
                 key="bva_agent_undo_confirm_btn",
                 use_container_width=True,
@@ -646,8 +655,213 @@ def _render_process_result(
 
 def render_app(db_path: Path | None = None) -> None:
     """Render the Streamlit BVA shopkeeper interface."""
-    st.set_page_config(page_title="Business Voice Assistant", layout="centered")
-    st.title("Business Voice Assistant (Kirana Ledger)")
+    st.set_page_config(page_title="Business Voice Assistant", layout="wide")
+    st.markdown(
+        """
+        <style>
+        html, body, [data-testid="stAppViewContainer"],
+        h1, h2, h3, h4, p, label, button, input, table, th, td {
+            font-family: Inter, "Segoe UI", system-ui, sans-serif;
+        }
+        [data-testid="stAppViewContainer"] {
+            background: linear-gradient(180deg, #EEF2FF 0%, #F5F7FB 100%);
+            color: #1E293B;
+        }
+        header[data-testid="stHeader"] {
+            background: transparent;
+        }
+        .stMainBlockContainer,
+        .block-container {
+            padding-top: 3.75rem;
+            padding-bottom: 2.5rem;
+            padding-left: 2.5rem;
+            padding-right: 2.5rem;
+            max-width: 1180px;
+        }
+        .bva-header {
+            margin-bottom: 1.1rem;
+        }
+        .bva-header::before {
+            content: "";
+            display: block;
+            width: 48px;
+            height: 3px;
+            border-radius: 3px;
+            background-color: #5271FF;
+            margin-bottom: 0.55rem;
+        }
+        .bva-header h1 {
+            font-size: 1.95rem;
+            font-weight: 700;
+            line-height: 1.3;
+            letter-spacing: -0.02em;
+            margin: 0 0 0.25rem 0;
+            color: #0F172A;
+        }
+        .bva-subtitle {
+            font-size: 0.95rem;
+            color: #64748B;
+            margin: 0;
+        }
+        div[data-testid="stTabs"] [role="tablist"] {
+            gap: 12px !important;
+            background-color: #FFFFFF !important;
+            padding: 0.4rem 0.5rem !important;
+            border-radius: 12px !important;
+            border: 1px solid rgba(226, 232, 240, 0.75) !important;
+            box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08) !important;
+            margin-bottom: 1.1rem !important;
+            flex-wrap: wrap;
+        }
+        div[data-testid="stTabs"] [role="tablist"]::after {
+            display: none !important;
+        }
+        div[data-testid="stTabs"] [data-testid="stTab"] {
+            border-radius: 9px !important;
+            padding: 0.55rem 1.1rem !important;
+            height: auto !important;
+            font-weight: 500 !important;
+            color: #475569 !important;
+            background: transparent !important;
+            border: none !important;
+            transition: color 0.15s ease, background-color 0.15s ease;
+        }
+        div[data-testid="stTabs"] [data-testid="stTab"] p {
+            color: inherit !important;
+            font-weight: inherit !important;
+        }
+        div[data-testid="stTabs"] [data-testid="stTab"] .react-aria-SelectionIndicator {
+            display: none !important;
+        }
+        div[data-testid="stTabs"] [data-testid="stTab"]:not([aria-selected="true"]):not([data-selected]):hover,
+        div[data-testid="stTabs"] [data-testid="stTab"][data-hovered]:not([aria-selected="true"]):not([data-selected]) {
+            color: #5271FF !important;
+            background-color: rgba(82, 113, 255, 0.07) !important;
+        }
+        div[data-testid="stTabs"] [data-testid="stTab"][aria-selected="true"],
+        div[data-testid="stTabs"] [data-testid="stTab"][data-selected] {
+            background-color: #5271FF !important;
+            color: #FFFFFF !important;
+            font-weight: 600 !important;
+        }
+        div[data-testid="stTabs"] [data-testid="stTab"][aria-selected="true"] p,
+        div[data-testid="stTabs"] [data-testid="stTab"][data-selected] p {
+            color: #FFFFFF !important;
+            font-weight: 600 !important;
+        }
+        div[data-testid="stLayoutWrapper"] > div[data-testid="stVerticalBlock"],
+        [data-testid="stVerticalBlockBorderWrapper"] {
+            background-color: #FFFFFF !important;
+            border: 1px solid rgba(226, 232, 240, 0.7) !important;
+            border-radius: 12px !important;
+            padding: 1.15rem 1.35rem !important;
+            box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08) !important;
+        }
+        div[data-testid="stLayoutWrapper"] > div[data-testid="stVerticalBlock"]:has(.st-key-bva_mic_recorder, [data-testid="stCustomComponentV1"]) {
+            background-color: #F5F7FF !important;
+            border: 1px solid rgba(82, 113, 255, 0.16) !important;
+        }
+        .st-key-bva_audio_input {
+            max-width: 520px;
+            margin: 0.25rem auto;
+            padding: 1rem 1.25rem;
+            border: 1.5px solid #5271FF;
+            border-radius: 12px;
+            background: #FFFFFF;
+            transition: border-color 0.2s ease, box-shadow 0.2s ease;
+        }
+        .st-key-bva_audio_input:has(button[aria-label*="Stop" i]) {
+            border-color: #E53935;
+            box-shadow: 0 0 0 3px rgba(229, 57, 53, 0.16);
+        }
+        .bva-recorder-caption {
+            text-align: center;
+            color: #64748B;
+            font-size: 0.85rem;
+            margin: 0.15rem 0 0.5rem 0;
+        }
+        div[data-testid="stButton"] button[kind="primary"] {
+            background-color: #5271FF;
+            border-color: #5271FF;
+            color: #FFFFFF;
+            border-radius: 10px;
+            font-weight: 600;
+        }
+        div[data-testid="stButton"] button[kind="primary"]:hover {
+            background-color: #405EE8;
+            border-color: #405EE8;
+        }
+        div[data-testid="stButton"] button:focus-visible {
+            outline: none;
+            box-shadow: 0 0 0 3px rgba(82, 113, 255, 0.28);
+        }
+        div[data-testid="stButton"] button[kind="secondary"] {
+            background-color: #FFFFFF;
+            color: #1E293B;
+            border: 1px solid #CBD5E1;
+            border-radius: 10px;
+            font-weight: 500;
+        }
+        div[data-testid="stButton"] button[kind="secondary"]:hover {
+            border-color: #5271FF;
+            color: #5271FF;
+        }
+        .st-key-bva_cancel_btn button,
+        .st-key-bva_agent_undo_cancel_btn button,
+        .st-key-bva_undo_cancel_btn button,
+        [class^="st-key-bva_qa_pay_cancel_"] button,
+        [class*=" st-key-bva_qa_pay_cancel_"] button,
+        [class^="st-key-bva_qa_unit_cancel_"] button,
+        [class*=" st-key-bva_qa_unit_cancel_"] button,
+        [class^="st-key-bva_unres_cust_"][class*="_cancel"] button,
+        [class*=" st-key-bva_unres_cust_"][class*="_cancel"] button,
+        [class^="st-key-bva_fuzzy_"][class*="_customer_cancel"] button,
+        [class*=" st-key-bva_fuzzy_"][class*="_customer_cancel"] button,
+        [class^="st-key-bva_fuzzy_"][class*="_item_cancel"] button,
+        [class*=" st-key-bva_fuzzy_"][class*="_item_cancel"] button {
+            border: 1px solid #E53935 !important;
+            color: #E53935 !important;
+            background-color: #FFFFFF !important;
+        }
+        .st-key-bva_cancel_btn button:hover,
+        .st-key-bva_agent_undo_cancel_btn button:hover,
+        .st-key-bva_undo_cancel_btn button:hover,
+        [class^="st-key-bva_qa_pay_cancel_"] button:hover,
+        [class*=" st-key-bva_qa_pay_cancel_"] button:hover,
+        [class^="st-key-bva_qa_unit_cancel_"] button:hover,
+        [class*=" st-key-bva_qa_unit_cancel_"] button:hover,
+        [class^="st-key-bva_unres_cust_"][class*="_cancel"] button:hover,
+        [class*=" st-key-bva_unres_cust_"][class*="_cancel"] button:hover,
+        [class^="st-key-bva_fuzzy_"][class*="_customer_cancel"] button:hover,
+        [class*=" st-key-bva_fuzzy_"][class*="_customer_cancel"] button:hover,
+        [class^="st-key-bva_fuzzy_"][class*="_item_cancel"] button:hover,
+        [class*=" st-key-bva_fuzzy_"][class*="_item_cancel"] button:hover {
+            background-color: #FEF2F2 !important;
+            border-color: #D32F2F !important;
+        }
+        .st-key-bva_command_text input:focus,
+        .st-key-bva_bal_search input:focus,
+        .st-key-bva_stock_search input:focus {
+            border-color: #5271FF !important;
+            box-shadow: 0 0 0 2px rgba(82, 113, 255, 0.22) !important;
+        }
+        [data-testid="stTable"] table {
+            border-radius: 10px;
+            overflow: hidden;
+        }
+        [data-testid="stTable"] th {
+            font-weight: 600;
+            background-color: #F5F7FF;
+            color: #1E293B;
+        }
+        </style>
+        <div class="bva-header">
+            <h1>Business Voice Assistant</h1>
+            <p class="bva-subtitle">Kirana Ledger — Voice &amp; text ledger assistant</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     parser_mode = st.sidebar.radio(
         "Parser Mode",
@@ -677,170 +891,209 @@ def render_app(db_path: Path | None = None) -> None:
         )
 
         with tab_cmd:
-            audio_file = st.audio_input(
-                "Record voice command (press to start, press again to stop)",
-                key="bva_audio_input",
-            )
-            if audio_file is not None:
-                st.session_state["bva_recorded_audio"] = audio_file.getvalue()
-                st.session_state["bva_recorded_audio_name"] = (
-                    getattr(audio_file, "name", "recording.wav") or "recording.wav"
-                )
-
-            if st.session_state.get("bva_recorded_audio"):
-                st.audio(st.session_state["bva_recorded_audio"])
-
-            if st.button("Transcribe", key="bva_transcribe_btn", use_container_width=True):
-                audio_bytes = st.session_state.get("bva_recorded_audio")
-                if not audio_bytes:
-                    st.warning("Please record audio first.")
-                else:
-                    result = transcribe_audio(
-                        conn,
-                        audio_bytes,
-                        _get_transcriber(),
-                        filename=st.session_state.get(
-                            "bva_recorded_audio_name", "recording.wav"
-                        ),
-                    )
-                    if result.ok:
-                        st.session_state["bva_command_text"] = result.transcript
-                        st.session_state["bva_last_result"] = None
-                        st.info(
-                            "Transcribed. Review/edit the text below, then click Process."
+            with st.container(border=True):
+                mic_payload = _bva_mic_recorder(key="bva_mic_recorder", default=None)
+                if mic_payload is not None:
+                    mic_sig = (
+                        (
+                            str(mic_payload.get("audio_b64", ""))[:64],
+                            len(str(mic_payload.get("audio_b64", ""))),
+                            str(mic_payload.get("mime_type", "")),
+                            mic_payload.get("duration"),
                         )
-                    else:
-                        st.error(result.error or "Transcription failed.")
+                        if isinstance(mic_payload, dict)
+                        else repr(mic_payload)[:128]
+                    )
+                    if mic_sig != st.session_state.get("bva_last_mic_payload_sig"):
+                        st.session_state["bva_last_mic_payload_sig"] = mic_sig
+                        decoded = decode_recorded_audio_payload(mic_payload)
+                        if decoded.ok:
+                            st.session_state["bva_recorded_audio"] = decoded.audio_bytes
+                            st.session_state["bva_recorded_audio_name"] = decoded.filename
+                        else:
+                            st.error(decoded.error or "Invalid audio recording.")
 
-            st.text_input(
-                "Shopkeeper command (Roman-Urdu / Urdu / English)",
-                key="bva_command_text",
-                placeholder="e.g. do kilo chawal Ali ke khate mein likh do",
-            )
-            st.button(
-                "Process",
-                type="primary",
-                key="bva_process_btn",
-                on_click=_on_process_command,
-                args=(resolved_db,),
-                use_container_width=True,
-            )
+                with st.expander("Fallback browser recorder"):
+                    audio_file = st.audio_input(
+                        "Record voice command (press to start, press again to stop)",
+                        key="bva_audio_input",
+                    )
+                    st.markdown(
+                        '<p class="bva-recorder-caption">'
+                        "Press to start recording, press again to stop."
+                        "</p>",
+                        unsafe_allow_html=True,
+                    )
+                    if audio_file is not None:
+                        fb_bytes = audio_file.getvalue()
+                        fb_sig = (len(fb_bytes), fb_bytes[:64])
+                        if fb_sig != st.session_state.get("bva_last_fallback_audio_sig"):
+                            st.session_state["bva_last_fallback_audio_sig"] = fb_sig
+                            st.session_state["bva_recorded_audio"] = fb_bytes
+                            st.session_state["bva_recorded_audio_name"] = (
+                                getattr(audio_file, "name", "recording.wav")
+                                or "recording.wav"
+                            )
+
+                if st.session_state.get("bva_recorded_audio"):
+                    st.audio(st.session_state["bva_recorded_audio"])
+
+                if st.button("Transcribe", key="bva_transcribe_btn", use_container_width=True):
+                    audio_bytes = st.session_state.get("bva_recorded_audio")
+                    if not audio_bytes:
+                        st.warning("Please record audio first.")
+                    else:
+                        result = transcribe_audio(
+                            conn,
+                            audio_bytes,
+                            _get_transcriber(),
+                            filename=st.session_state.get(
+                                "bva_recorded_audio_name", "recording.wav"
+                            ),
+                        )
+                        if result.ok:
+                            st.session_state["bva_command_text"] = result.transcript
+                            st.session_state["bva_last_result"] = None
+                            st.info(
+                                "Transcribed. Review or edit the text below, then click Process."
+                            )
+                        else:
+                            st.error(result.error or "Transcription failed.")
+
+            with st.container(border=True):
+                st.text_input(
+                    "Shopkeeper command",
+                    key="bva_command_text",
+                    placeholder="e.g. do kilo chawal Ali ke khate mein likh do",
+                )
+                st.button(
+                    "Process",
+                    type="primary",
+                    key="bva_process_btn",
+                    on_click=_on_process_command,
+                    args=(resolved_db,),
+                    use_container_width=True,
+                )
 
             last_result = st.session_state.get("bva_last_result")
             if last_result is not None:
                 _render_process_result(conn, store, last_result, resolved_db)
 
         with tab_bal:
-            bal_search = st.text_input("Search customer", key="bva_bal_search")
-            rows = get_balances_view(conn, bal_search)
-            if rows:
-                st.table(
-                    [
-                        {
-                            "ID": r.customer_id,
-                            "Customer": r.name,
-                            "Phone": r.phone or "-",
-                            "Balance (Rs)": r.balance,
-                        }
-                        for r in rows
-                    ]
-                )
-                for r in rows:
-                    with st.expander(f"{r.name} — Ledger (Balance: Rs {r.balance})"):
-                        entries = get_customer_ledger_entries(conn, r.customer_id)
-                        if entries:
-                            st.table(
-                                [
-                                    {
-                                        "Date": e.date_str,
-                                        "Description": e.description,
-                                        "Amount (Rs)": e.amount,
-                                        "Running Balance (Rs)": e.running_balance,
-                                    }
-                                    for e in entries
-                                ]
-                            )
-                        else:
-                            st.info("No ledger entries for this customer yet.")
-            else:
-                st.info("No customers found.")
+            with st.container(border=True):
+                bal_search = st.text_input("Search customer", key="bva_bal_search")
+                rows = get_balances_view(conn, bal_search)
+                if rows:
+                    st.table(
+                        [
+                            {
+                                "ID": r.customer_id,
+                                "Customer": r.name,
+                                "Phone": r.phone or "-",
+                                "Balance (Rs)": r.balance,
+                            }
+                            for r in rows
+                        ]
+                    )
+                    for r in rows:
+                        with st.expander(f"{r.name} — Ledger (Balance: Rs {r.balance})"):
+                            entries = get_customer_ledger_entries(conn, r.customer_id)
+                            if entries:
+                                st.table(
+                                    [
+                                        {
+                                            "Date": e.date_str,
+                                            "Description": e.description,
+                                            "Amount (Rs)": e.amount,
+                                            "Running Balance (Rs)": e.running_balance,
+                                        }
+                                        for e in entries
+                                    ]
+                                )
+                            else:
+                                st.info("No ledger entries for this customer yet.")
+                else:
+                    st.info("No customers found.")
 
         with tab_stock:
-            stock_search = st.text_input("Search item", key="bva_stock_search")
-            items = get_stock_view(conn, stock_search)
-            if items:
-                st.table(
-                    [
-                        {
-                            "ID": it.item_id,
-                            "Item": it.name,
-                            "Unit": it.unit,
-                            "Price (Rs)": it.price,
-                            "Stock": str(it.stock),
-                            "Low Stock": "YES" if it.is_low_stock else "No",
-                        }
-                        for it in items
-                    ]
-                )
-            else:
-                st.info("No items found.")
+            with st.container(border=True):
+                stock_search = st.text_input("Search item", key="bva_stock_search")
+                items = get_stock_view(conn, stock_search)
+                if items:
+                    st.table(
+                        [
+                            {
+                                "ID": it.item_id,
+                                "Item": it.name,
+                                "Unit": it.unit,
+                                "Price (Rs)": it.price,
+                                "Stock": str(it.stock),
+                                "Low Stock": "YES" if it.is_low_stock else "No",
+                            }
+                            for it in items
+                        ]
+                    )
+                else:
+                    st.info("No items found.")
 
         with tab_undo:
-            st.write("Reverse the last non-reversed transaction via a reversal entry.")
-            if st.button("Undo last transaction", key="bva_undo_request_btn"):
-                st.session_state["bva_undo_pending_confirm"] = True
+            with st.container(border=True):
+                st.write("Reverse the last non-reversed transaction via a reversal entry.")
+                if st.button("Undo last transaction", key="bva_undo_request_btn"):
+                    st.session_state["bva_undo_pending_confirm"] = True
 
-            if st.session_state.get("bva_undo_pending_confirm"):
-                st.warning("Are you sure you want to undo the last transaction?")
-                u_confirm, u_cancel = st.columns(2)
-                if u_confirm.button(
-                    "Confirm Undo", type="primary", key="bva_undo_confirm_btn"
-                ):
-                    undo_res = execute_undo(conn)
-                    st.session_state["bva_undo_pending_confirm"] = False
-                    if undo_res.ok and undo_res.result is not None:
-                        st.session_state["bva_action_message"] = (
-                            "success",
-                            f"Reversed via transaction #{undo_res.result.transaction.id}.",
-                        )
-                    else:
-                        st.session_state["bva_action_message"] = (
-                            "error",
-                            undo_res.error or "Undo failed.",
-                        )
-                    st.rerun()
+                if st.session_state.get("bva_undo_pending_confirm"):
+                    st.warning("Are you sure you want to undo the last transaction?")
+                    u_confirm, u_cancel = st.columns(2)
+                    if u_confirm.button(
+                        "Confirm Undo", type="primary", key="bva_undo_confirm_btn"
+                    ):
+                        undo_res = execute_undo(conn)
+                        st.session_state["bva_undo_pending_confirm"] = False
+                        if undo_res.ok and undo_res.result is not None:
+                            st.session_state["bva_action_message"] = (
+                                "success",
+                                f"Reversed via transaction #{undo_res.result.transaction.id}.",
+                            )
+                        else:
+                            st.session_state["bva_action_message"] = (
+                                "error",
+                                undo_res.error or "Undo failed.",
+                            )
+                        st.rerun()
 
-                if u_cancel.button("Cancel Undo", key="bva_undo_cancel_btn"):
-                    st.session_state["bva_undo_pending_confirm"] = False
-                    st.rerun()
+                    if u_cancel.button("Cancel Undo", key="bva_undo_cancel_btn"):
+                        st.session_state["bva_undo_pending_confirm"] = False
+                        st.rerun()
 
         with tab_coll:
-            collection = get_todays_collection_view(conn)
-            c_total, c_cash, c_pay = st.columns(3)
-            c_total.metric(
-                f"Today's Collection ({collection.date} PKT)",
-                f"Rs {collection.total_collection}",
-            )
-            c_cash.metric("Cash Sales", f"Rs {collection.cash_sales}")
-            c_pay.metric("Payments Received", f"Rs {collection.payments_received}")
-
-            if collection.has_reversal_today:
-                st.info(
-                    "Note: One or more of today's cash entries were reversed via undo; "
-                    "the total above reflects the reversal."
+            with st.container(border=True):
+                collection = get_todays_collection_view(conn)
+                c_total, c_cash, c_pay = st.columns(3)
+                c_total.metric(
+                    f"Today's Collection ({collection.date} PKT)",
+                    f"Rs {collection.total_collection}",
                 )
+                c_cash.metric("Cash Sales", f"Rs {collection.cash_sales}")
+                c_pay.metric("Payments Received", f"Rs {collection.payments_received}")
 
-            if collection.entries:
-                st.table(
-                    [
-                        {
-                            "Time (PKT)": e.time_str,
-                            "Customer": e.customer_name,
-                            "Items / Description": e.description,
-                            "Amount (Rs)": e.amount,
-                        }
-                        for e in collection.entries
-                    ]
-                )
-            else:
-                st.info("No cash entries recorded today.")
+                if collection.has_reversal_today:
+                    st.info(
+                        "Note: One or more of today's cash entries were reversed via undo; "
+                        "the total above reflects the reversal."
+                    )
+
+                if collection.entries:
+                    st.table(
+                        [
+                            {
+                                "Time (PKT)": e.time_str,
+                                "Customer": e.customer_name,
+                                "Items / Description": e.description,
+                                "Amount (Rs)": e.amount,
+                            }
+                            for e in collection.entries
+                        ]
+                    )
+                else:
+                    st.info("No cash entries recorded today.")
