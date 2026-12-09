@@ -9,7 +9,8 @@ from datetime import date, datetime, time, timedelta, timezone
 
 from bva.services.customers import get_customer
 from bva.services.exceptions import ValidationError
-from bva.services.types import DailySummary
+from bva.services.ledger import get_transaction
+from bva.services.types import DailySummary, Transaction
 
 PKT = timezone(timedelta(hours=5), name="PKT")
 
@@ -183,3 +184,34 @@ def get_customer_statement_csv(conn: sqlite3.Connection, customer_id: int) -> st
         )
 
     return buffer.getvalue()
+
+
+def _normalize_utc_datetime(dt: datetime, label: str) -> datetime:
+    if not isinstance(dt, datetime):
+        raise ValidationError(
+            f"{label} must be a datetime, got {type(dt).__name__}."
+        )
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def list_transactions_between(
+    conn: sqlite3.Connection,
+    start_utc: datetime,
+    end_utc: datetime,
+) -> list[Transaction]:
+    """SELECT-only: return transactions with timestamp in [start_utc, end_utc) ordered by id ASC."""
+    start_dt = _normalize_utc_datetime(start_utc, "start_utc")
+    end_dt = _normalize_utc_datetime(end_utc, "end_utc")
+
+    rows = conn.execute(
+        "SELECT id, timestamp FROM transactions ORDER BY id ASC;"
+    ).fetchall()
+
+    results: list[Transaction] = []
+    for row in rows:
+        tx_dt = _parse_utc_timestamp(str(row["timestamp"]))
+        if start_dt <= tx_dt < end_dt:
+            results.append(get_transaction(conn, int(row["id"])))
+    return results

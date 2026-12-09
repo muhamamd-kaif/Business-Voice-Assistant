@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -14,18 +16,37 @@ from bva.mcp_server.tools import (
     UndoProposalStore,
 )
 from bva.nlp.parser import PAYMENT_TYPE_QUESTION
-from bva.services import ProposalStore, add_customer, add_item
+from bva.services import (
+    LineItemInput,
+    ProposalStore,
+    add_customer,
+    add_item,
+    get_customer_balance,
+    list_transactions_between,
+    record_cash_sale,
+    record_credit_sale,
+    record_payment,
+    undo_transaction,
+)
 from bva.ui.handlers import (
+    apply_word_replacement,
     build_followup_phrase,
+    build_resubmit_phrase,
     cancel_ui_proposal,
     cancel_ui_undo,
     confirm_ui_proposal,
     confirm_ui_undo,
     execute_undo,
+    find_fuzzy_suggestions,
     get_balances_view,
+    get_catalogue_names,
+    get_customer_ledger_entries,
     get_stock_view,
+    get_todays_collection_view,
     process_command,
     process_command_agent,
+    rewrite_command,
+    suggest_corrections,
 )
 
 
@@ -347,3 +368,643 @@ def test_process_command_agent_undo_flow_and_expired_or_finalized_errors(
     assert expired_confirm.ok is False
     assert expired_confirm.error is not None
     assert "expired" in expired_confirm.error.lower()
+
+
+def test_list_transactions_between_window_and_no_writes(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    item_id = ui_conn.execute("SELECT id FROM items WHERE name = 'chawal';").fetchone()[0]
+    tx1 = record_cash_sale(
+        ui_conn, lines=[LineItemInput(item_id=item_id, quantity=1)]
+    ).transaction
+    tx2 = record_cash_sale(
+        ui_conn, lines=[LineItemInput(item_id=item_id, quantity=2)]
+    ).transaction
+
+    t1 = datetime.fromisoformat(tx1.timestamp.replace("Z", "+00:00"))
+    t2 = datetime.fromisoformat(tx2.timestamp.replace("Z", "+00:00"))
+    start_utc = t1 - timedelta(seconds=1)
+    end_utc = t2 + timedelta(seconds=1)
+
+    changes_before = ui_conn.total_changes
+    audit_before = ui_conn.execute("SELECT COUNT(*) FROM audit_log;").fetchone()[0]
+    tx_before = ui_conn.execute("SELECT COUNT(*) FROM transactions;").fetchone()[0]
+
+    ui_conn.execute("PRAGMA query_only = ON;")
+    try:
+        in_window = list_transactions_between(ui_conn, start_utc, end_utc)
+        before_window = list_transactions_between(
+            ui_conn, start_utc - timedelta(days=2), start_utc - timedelta(days=1)
+        )
+        after_window = list_transactions_between(
+            ui_conn, end_utc + timedelta(days=1), end_utc + timedelta(days=2)
+        )
+    finally:
+        ui_conn.execute("PRAGMA query_only = OFF;")
+
+    assert [t.id for t in in_window] == [tx1.id, tx2.id]
+    assert len(in_window[0].lines) == 1
+    assert before_window == []
+    assert after_window == []
+    assert ui_conn.total_changes == changes_before
+    assert ui_conn.execute("SELECT COUNT(*) FROM audit_log;").fetchone()[0] == audit_before
+    assert ui_conn.execute("SELECT COUNT(*) FROM transactions;").fetchone()[0] == tx_before
+
+
+def test_todays_collection_sums_cash_and_payments_excludes_credit_and_nets_reversals(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    chawal_id = ui_conn.execute(
+        "SELECT id FROM items WHERE name = 'chawal';"
+    ).fetchone()[0]
+    ali_id = ui_conn.execute(
+        "SELECT id FROM customers WHERE name = 'Ali Raza';"
+    ).fetchone()[0]
+
+    cash_tx = record_cash_sale(
+        ui_conn, lines=[LineItemInput(item_id=chawal_id, quantity=2)]
+    ).transaction
+    pay_tx = record_payment(ui_conn, customer_id=ali_id, amount=400).transaction
+    credit_tx = record_credit_sale(
+        ui_conn,
+        customer_id=ali_id,
+        lines=[LineItemInput(item_id=chawal_id, quantity=1)],
+    ).transaction
+
+    view = get_todays_collection_view(ui_conn)
+    assert view.cash_sales == 560
+    assert view.payments_received == 400
+    assert view.total_collection == 960
+    assert view.has_reversal_today is False
+    assert [e.transaction_id for e in view.entries] == [cash_tx.id, pay_tx.id]
+    assert view.entries[0].customer_name == "walk-in"
+    assert view.entries[0].description == "2 kg chawal"
+    assert view.entries[1].customer_name == "Ali Raza"
+    assert view.entries[1].description == "payment received"
+
+    # Reversing today's cash sale subtracts from today's collection
+    rev_cash = undo_transaction(ui_conn, cash_tx.id).transaction
+    view_after_cash_rev = get_todays_collection_view(ui_conn)
+    assert view_after_cash_rev.cash_sales == 0
+    assert view_after_cash_rev.payments_received == 400
+    assert view_after_cash_rev.total_collection == 400
+    assert view_after_cash_rev.has_reversal_today is True
+    assert any(
+        e.transaction_id == rev_cash.id and e.amount == -560
+        for e in view_after_cash_rev.entries
+    )
+
+    # Reversing today's credit sale does not affect cash collection
+    undo_transaction(ui_conn, credit_tx.id)
+    view_after_credit_rev = get_todays_collection_view(ui_conn)
+    assert view_after_credit_rev.total_collection == 400
+
+
+def test_todays_collection_yesterday_cash_sale_reversed_today_does_not_reduce_today(
+    ui_conn: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import bva.services.ledger as ledger_mod
+
+    chawal_id = ui_conn.execute(
+        "SELECT id FROM items WHERE name = 'chawal';"
+    ).fetchone()[0]
+    doodh_id = ui_conn.execute(
+        "SELECT id FROM items WHERE name = 'doodh';"
+    ).fetchone()[0]
+
+    # Yesterday (2026-12-08 12:00 PKT == 2026-12-08 07:00 UTC)
+    monkeypatch.setattr(ledger_mod, "utc_now_iso", lambda: "2026-12-08T07:00:00+00:00")
+    yest_cash = record_cash_sale(
+        ui_conn, lines=[LineItemInput(item_id=chawal_id, quantity=1)]
+    ).transaction  # Rs 280
+
+    # Today (2026-12-09 12:00 PKT == 2026-12-09 07:00 UTC)
+    monkeypatch.setattr(ledger_mod, "utc_now_iso", lambda: "2026-12-09T07:00:00+00:00")
+    record_cash_sale(
+        ui_conn, lines=[LineItemInput(item_id=chawal_id, quantity=2)]
+    )  # Rs 560
+    today_cash_to_undo = record_cash_sale(
+        ui_conn, lines=[LineItemInput(item_id=doodh_id, quantity=1)]
+    ).transaction  # Rs 260
+
+    # Reverse yesterday's cash sale today -> must NOT reduce today's collection
+    undo_transaction(ui_conn, yest_cash.id)
+    view_after_yest_undo = get_todays_collection_view(ui_conn, target_date="2026-12-09")
+    assert view_after_yest_undo.cash_sales == 820
+    assert view_after_yest_undo.total_collection == 820
+    assert view_after_yest_undo.has_reversal_today is False
+
+    # Reverse today's cash sale today -> MUST reduce today's collection
+    undo_transaction(ui_conn, today_cash_to_undo.id)
+    view_after_today_undo = get_todays_collection_view(ui_conn, target_date="2026-12-09")
+    assert view_after_today_undo.cash_sales == 560
+    assert view_after_today_undo.total_collection == 560
+    assert view_after_today_undo.has_reversal_today is True
+
+
+def test_customer_ledger_entries_descriptions_and_running_balance(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    chawal_id = ui_conn.execute(
+        "SELECT id FROM items WHERE name = 'chawal';"
+    ).fetchone()[0]
+    ali_id = ui_conn.execute(
+        "SELECT id FROM customers WHERE name = 'Ali Raza';"
+    ).fetchone()[0]
+    bilal_id = ui_conn.execute(
+        "SELECT id FROM customers WHERE name = 'Bilal Ahmed';"
+    ).fetchone()[0]
+
+    t1 = record_credit_sale(
+        ui_conn,
+        customer_id=ali_id,
+        lines=[LineItemInput(item_id=chawal_id, quantity=2)],
+    ).transaction  # +560 -> 560
+    # Other customer entry in between (must be excluded from Ali's entries)
+    record_credit_sale(
+        ui_conn,
+        customer_id=bilal_id,
+        lines=[LineItemInput(item_id=chawal_id, quantity=1)],
+    )
+    t2 = record_payment(ui_conn, customer_id=ali_id, amount=200).transaction  # -200 -> 360
+    t3 = record_cash_sale(
+        ui_conn,
+        customer_id=ali_id,
+        lines=[LineItemInput(item_id=chawal_id, quantity=1)],
+    ).transaction  # cash sale -> excluded from Udhaar Khata
+    undo_transaction(ui_conn, t3.id)  # reversal of cash sale -> also excluded
+    t4 = undo_transaction(ui_conn, t2.id).transaction  # reverses payment -> +200 -> 560
+    t5 = undo_transaction(ui_conn, t1.id).transaction  # reverses credit -> -560 -> 0
+
+    entries = get_customer_ledger_entries(ui_conn, ali_id)
+    assert [e.transaction_id for e in entries] == [t1.id, t2.id, t4.id, t5.id]
+    assert [e.running_balance for e in entries] == [560, 360, 560, 0]
+    assert entries[0].description == "2 kg chawal"
+    assert entries[1].description == "payment received"
+    assert "Reversal" in entries[2].description and "payment received" in entries[2].description
+    assert "Reversal" in entries[3].description and "2 kg chawal" in entries[3].description
+    assert entries[-1].running_balance == get_customer_balance(ui_conn, ali_id)
+
+
+def test_customer_ledger_udhaar_filtering_running_balance_and_duplicate_id_error(
+    ui_conn: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import bva.ui.handlers as handlers_mod
+    from bva.services import NotFoundError, get_transaction as real_get_transaction
+
+    chawal_id = ui_conn.execute(
+        "SELECT id FROM items WHERE name = 'chawal';"
+    ).fetchone()[0]
+    ali_id = ui_conn.execute(
+        "SELECT id FROM customers WHERE name = 'Ali Raza';"
+    ).fetchone()[0]
+
+    # 1. One cash_sale and one credit_sale -> only the credit_sale appears
+    cash1 = record_cash_sale(
+        ui_conn,
+        customer_id=ali_id,
+        lines=[LineItemInput(item_id=chawal_id, quantity=1)],
+    ).transaction  # Rs 280 cash (excluded)
+    cred1 = record_credit_sale(
+        ui_conn,
+        customer_id=ali_id,
+        lines=[LineItemInput(item_id=chawal_id, quantity=2)],
+    ).transaction  # +560 -> 560
+
+    entries_initial = get_customer_ledger_entries(ui_conn, ali_id)
+    assert [e.transaction_id for e in entries_initial] == [cred1.id]
+    assert entries_initial[0].running_balance == 560
+
+    # 2. Cash sale (and its reversal) between two credit_sales neither appears nor alters running balance
+    cash2 = record_cash_sale(
+        ui_conn,
+        customer_id=ali_id,
+        lines=[LineItemInput(item_id=chawal_id, quantity=1)],
+    ).transaction  # Rs 280 cash (excluded)
+    rev_cash2 = undo_transaction(ui_conn, cash2.id).transaction  # reversal of cash_sale (excluded)
+    cred2 = record_credit_sale(
+        ui_conn,
+        customer_id=ali_id,
+        lines=[LineItemInput(item_id=chawal_id, quantity=1)],
+    ).transaction  # +280 -> 840
+
+    entries_after_second_credit = get_customer_ledger_entries(ui_conn, ali_id)
+    assert [e.transaction_id for e in entries_after_second_credit] == [cred1.id, cred2.id]
+    assert [e.running_balance for e in entries_after_second_credit] == [560, 840]
+
+    # 3. Payment received ("payment received") + reversal of credit_sale drops running balance
+    pay = record_payment(ui_conn, customer_id=ali_id, amount=240).transaction  # -240 -> 600
+    rev_cred2 = undo_transaction(ui_conn, cred2.id).transaction  # -280 -> 320
+
+    entries = get_customer_ledger_entries(ui_conn, ali_id)
+    tx_ids = [e.transaction_id for e in entries]
+    assert tx_ids == [cred1.id, cred2.id, pay.id, rev_cred2.id]
+    assert cash1.id not in tx_ids
+    assert cash2.id not in tx_ids
+    assert rev_cash2.id not in tx_ids
+    assert [e.running_balance for e in entries] == [560, 840, 600, 320]
+    assert entries[2].description == "payment received"
+    assert entries[-1].running_balance == get_customer_balance(ui_conn, ali_id) == 320
+
+    # 4. Never listed twice, and raises ValueError (no silent dedupe) if a transaction ID repeats
+    assert len(tx_ids) == len(set(tx_ids))
+
+    first_tx = real_get_transaction(ui_conn, cred1.id)
+
+    def _dup_get_transaction(conn: sqlite3.Connection, tx_id: int):
+        if tx_id in (1, 2):
+            return first_tx
+        raise NotFoundError(f"Transaction {tx_id} not found")
+
+    monkeypatch.setattr(handlers_mod, "get_transaction", _dup_get_transaction)
+    with pytest.raises(ValueError, match="Duplicate transaction ID"):
+        get_customer_ledger_entries(ui_conn, ali_id)
+
+
+def test_stock_reduced_by_cash_and_credit_sales_and_unchanged_by_cancelled_proposal(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    store = ProposalStore()
+
+    def _chawal_stock() -> Decimal:
+        return next(r.stock for r in get_stock_view(ui_conn, "chawal") if r.name == "chawal")
+
+    assert _chawal_stock() == Decimal("50")
+
+    # Cancelled proposal must not change stock
+    cancelled_prop = process_command(
+        ui_conn, store, "Ali ke khate mein 3 kilo chawal likh do"
+    )
+    assert cancelled_prop.proposal is not None
+    assert cancel_ui_proposal(store, cancelled_prop.proposal.proposal_id).ok is True
+    assert _chawal_stock() == Decimal("50")
+
+    # Cash sale reduces stock
+    cash_prop = process_command(ui_conn, store, "2 kilo chawal cash")
+    assert cash_prop.proposal is not None
+    assert confirm_ui_proposal(ui_conn, store, cash_prop.proposal.proposal_id).ok is True
+    assert _chawal_stock() == Decimal("48")
+
+    # Credit sale reduces stock
+    credit_prop = process_command(
+        ui_conn, store, "Ali ke khate mein 4 kilo chawal likh do"
+    )
+    assert credit_prop.proposal is not None
+    assert confirm_ui_proposal(ui_conn, store, credit_prop.proposal.proposal_id).ok is True
+    assert _chawal_stock() == Decimal("44")
+
+
+def test_resubmit_uses_edited_command_text_and_scopes_item_unit(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    # Shopkeeper edits misheard "doud" -> "doodh" in the command box before answering
+    edited_box_text = "Ali ko 2 kilo doodh dena"
+    combined = build_resubmit_phrase(edited_box_text, "2 litre", item_name="doodh")
+    assert "doud" not in combined
+    assert "2 litre doodh" in combined
+
+    with_cash = build_resubmit_phrase(combined, "cash")
+    parsed = parse_command_hybrid(ui_conn, with_cash)
+    assert parsed.intent == "cash_sale"
+    assert parsed.is_ready is True
+    assert parsed.items[0].resolution is not None
+    assert parsed.items[0].resolution.match is not None
+    assert parsed.items[0].resolution.match.name == "doodh"
+    assert parsed.items[0].unit == "litre"
+
+    # Per-item unit replacement must only update the targeted item's unit
+    multi = "2 kilo chawal aur 2 kilo doodh Ali ko udhaar"
+    updated_multi = build_resubmit_phrase(multi, "2 litre", item_name="doodh")
+    assert "2 kilo chawal" in updated_multi
+    assert "2 litre doodh" in updated_multi
+
+
+def test_fuzzy_suggestions_single_match_does_not_mutate_until_confirmed(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    cmd = "Ali ko 2 kilo dood cash"
+    suggestions = find_fuzzy_suggestions(ui_conn, cmd)
+    assert len(suggestions) == 1
+    assert suggestions[0].token == "dood"
+    assert suggestions[0].entity_kind == "item"
+    assert suggestions[0].candidates == ("doodh",)
+    assert suggestions[0].score >= 80.0
+    # Original command text is unchanged until explicit confirmation
+    assert cmd == "Ali ko 2 kilo dood cash"
+
+    confirmed = apply_word_replacement(cmd, suggestions[0].token, suggestions[0].candidates[0])
+    assert confirmed == "Ali ko 2 kilo doodh cash"
+
+
+def test_fuzzy_suggestions_multiple_candidates_and_separate_customer_item_groups(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    add_customer(ui_conn, name="Usman", aliases=[])
+    add_customer(ui_conn, name="Usama", aliases=[])
+
+    multi_cust = find_fuzzy_suggestions(ui_conn, "Usma ko 2 kilo chawal udhaar")
+    cust_only = [s for s in multi_cust if s.entity_kind == "customer"]
+    assert len(cust_only) == 1
+    assert set(cust_only[0].candidates) == {"Usman", "Usama"}
+    assert len(cust_only[0].candidates) == len(set(cust_only[0].candidates))
+
+    # When both a customer and an item match the same token, return two separate groups
+    add_customer(ui_conn, name="Chawala", aliases=[])
+    both = find_fuzzy_suggestions(ui_conn, "chawla")
+    kinds = {s.entity_kind for s in both}
+    assert kinds == {"customer", "item"}
+    by_kind = {s.entity_kind: s for s in both}
+    assert "Chawala" in by_kind["customer"].candidates
+    assert "chawal" in by_kind["item"].candidates
+    assert "chawal" not in by_kind["customer"].candidates
+    assert "Chawala" not in by_kind["item"].candidates
+
+
+def test_fuzzy_suggestions_no_match_and_stopwords_produce_no_suggestion(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    assert find_fuzzy_suggestions(ui_conn, "Ali ko 2 kilo xyzqwert cash") == []
+
+    stopword_phrase = (
+        "ko ka ke ki mein may aur cash udhaar kilo kg litre dozen "
+        "do de dena diye likh kar hai hain"
+    )
+    assert find_fuzzy_suggestions(ui_conn, stopword_phrase) == []
+
+
+def test_suggest_corrections_valid_whole_word_case_insensitive_and_no_mutation(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    catalogue = get_catalogue_names(ui_conn)
+    fake = FakeLLMClient(
+        default_response={
+            "corrections": [
+                {"from_word": "DUT", "to_word": "doodh", "reason": "Likely Roman-Urdu milk"},
+                # Partial substring of "dut" must be rejected
+                {"from_word": "ut", "to_word": "chawal", "reason": "Substring should fail"},
+            ]
+        }
+    )
+    cmd = "Ali ko 2 litre dut cash"
+    result = suggest_corrections(fake, cmd, catalogue)
+    assert result.error is None
+    assert result.corrections == (("DUT", "doodh", "Likely Roman-Urdu milk"),)
+    # Command text is untouched until explicit confirmation via apply_word_replacement
+    assert cmd == "Ali ko 2 litre dut cash"
+    assert apply_word_replacement(cmd, "DUT", "doodh") == "Ali ko 2 litre doodh cash"
+
+
+def test_suggest_corrections_rejects_non_catalogue_and_number_or_unit_changes() -> None:
+    # Include a unit word in catalogue_names to prove unit words are still rejected
+    catalogue = ("doodh", "chawal", "Usman", "litre", "kg")
+    fake = FakeLLMClient(
+        default_response={
+            "corrections": [
+                {"from_word": "dut", "to_word": "unknown_item", "reason": "Not in catalogue"},
+                {"from_word": "2", "to_word": "Usman", "reason": "Number change"},
+                {"from_word": "kilo", "to_word": "litre", "reason": "Unit change"},
+                {"from_word": "dut", "to_word": "kg", "reason": "to_word is unit"},
+                {"from_word": "dut", "to_word": "litre", "reason": "to_word is unit"},
+                {"from_word": "Aisman", "to_word": "Usman", "reason": "Valid customer"},
+            ]
+        }
+    )
+    result = suggest_corrections(fake, "Aisman ko 2 kilo dut cash", catalogue)
+    assert result.error is None
+    assert result.corrections == (("Aisman", "Usman", "Valid customer"),)
+
+
+def test_suggest_corrections_malformed_json_extra_fields_and_client_errors() -> None:
+    catalogue = ("doodh", "chawal")
+
+    # Malformed JSON
+    bad_json_client = FakeLLMClient(default_response="{not valid json")
+    res_bad = suggest_corrections(bad_json_client, "2 litre dut", catalogue)
+    assert res_bad.corrections == ()
+    assert res_bad.error is not None
+
+    # Extra forbidden field (e.g., price) rejected by Pydantic extra="forbid"
+    extra_field_client = FakeLLMClient(
+        default_response={
+            "corrections": [
+                {"from_word": "dut", "to_word": "doodh", "reason": "ok", "price": 260}
+            ]
+        }
+    )
+    res_extra = suggest_corrections(extra_field_client, "2 litre dut", catalogue)
+    assert res_extra.corrections == ()
+    assert res_extra.error is not None
+
+    # Client exception does not crash
+    err_client = FakeLLMClient(error=RuntimeError("quota exceeded"))
+    res_err = suggest_corrections(err_client, "2 litre dut", catalogue)
+    assert res_err.corrections == ()
+    assert res_err.error is not None and "quota exceeded" in res_err.error
+
+    # None client does not crash
+    res_none = suggest_corrections(None, "2 litre dut", catalogue)
+    assert res_none.corrections == ()
+    assert res_none.error is not None
+
+
+def test_rewrite_command_full_rewrite_lists_changes_and_allows_valid_unit_fix(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    fake = FakeLLMClient(
+        default_response={
+            "corrected_text": "Ali ko 2 litre doodh dena",
+            "changes": [
+                {"from_word": "dut", "to_word": "doodh", "reason": "Roman-Urdu milk"},
+                {"from_word": "kilo", "to_word": "litre", "reason": "doodh is sold in litre"},
+            ],
+            "unknown_words": [],
+        }
+    )
+    orig = "Ali ko 2 kilo dut dena"
+    res = rewrite_command(ui_conn, fake, orig)
+    assert res.error is None
+    assert res.original_text == orig
+    assert res.corrected_text == "Ali ko 2 litre doodh dena"
+    assert [(c.from_word, c.to_word) for c in res.changes] == [
+        ("dut", "doodh"),
+        ("kilo", "litre"),
+    ]
+    assert res.unknown_words == ()
+
+
+def test_rewrite_command_rejects_kg_item_changed_to_litre_and_quantity_changes(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    # chawal is a kg item -> changing kilo to litre must be rejected
+    bad_unit_fake = FakeLLMClient(
+        default_response={
+            "corrected_text": "Ali ko 2 litre chawal dena",
+            "changes": [
+                {"from_word": "kilo", "to_word": "litre", "reason": "wrong unit"},
+            ],
+            "unknown_words": [],
+        }
+    )
+    orig_chawal = "Ali ko 2 kilo chawal dena"
+    res_unit = rewrite_command(ui_conn, bad_unit_fake, orig_chawal)
+    assert res_unit.corrected_text == orig_chawal
+    assert res_unit.error is not None
+
+    # Quantity change (2 -> 5) must be rejected
+    bad_qty_fake = FakeLLMClient(
+        default_response={
+            "corrected_text": "Ali ko 5 kilo chawal dena",
+            "changes": [
+                {"from_word": "2", "to_word": "5", "reason": "changed qty"},
+            ],
+            "unknown_words": [],
+        }
+    )
+    res_qty = rewrite_command(ui_conn, bad_qty_fake, orig_chawal)
+    assert res_qty.corrected_text == orig_chawal
+    assert res_qty.error is not None
+
+
+def test_rewrite_command_reports_unknown_item_and_handles_malformed_or_error_output(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    # Unknown item kept unchanged and reported in unknown_words
+    unknown_fake = FakeLLMClient(
+        default_response={
+            "corrected_text": "Ali ko 2 kilo zaffran dena",
+            "changes": [],
+            "unknown_words": ["zaffran"],
+        }
+    )
+    orig = "Ali ko 2 kilo zaffran dena"
+    res_unk = rewrite_command(ui_conn, unknown_fake, orig)
+    assert res_unk.error is None
+    assert res_unk.corrected_text == orig
+    assert "zaffran" in res_unk.unknown_words
+
+    # Malformed JSON keeps original text with error
+    res_bad_json = rewrite_command(
+        ui_conn, FakeLLMClient(default_response="{broken json"), orig
+    )
+    assert res_bad_json.corrected_text == orig
+    assert res_bad_json.error is not None
+
+    # Extra forbidden field (price) rejected by strict Pydantic
+    res_extra = rewrite_command(
+        ui_conn,
+        FakeLLMClient(
+            default_response={
+                "corrected_text": orig,
+                "changes": [],
+                "unknown_words": [],
+                "price": 500,
+            }
+        ),
+        orig,
+    )
+    assert res_extra.corrected_text == orig
+    assert res_extra.error is not None
+
+    # Client exception & None client keep original text with error
+    res_err = rewrite_command(
+        ui_conn, FakeLLMClient(error=RuntimeError("rate limit")), orig
+    )
+    assert res_err.corrected_text == orig
+    assert res_err.error is not None and "rate limit" in res_err.error
+
+    res_none = rewrite_command(ui_conn, None, orig)
+    assert res_none.corrected_text == orig
+    assert res_none.error is not None
+
+
+def test_rewrite_command_two_arg_json_string_client_applies_rewrite_and_records_unit_changes(
+    ui_conn: sqlite3.Connection,
+) -> None:
+    add_customer(ui_conn, name="Usman Tariq", aliases=["Usman"])
+    add_item(
+        ui_conn,
+        name="chini",
+        aliases=["sugar"],
+        unit="kg",
+        price=150,
+        stock=20,
+        reorder_level=5,
+    )
+    add_item(
+        ui_conn,
+        name="chai patti",
+        aliases=["tea", "patti"],
+        unit="packet",
+        price=200,
+        stock=15,
+        reorder_level=3,
+    )
+
+    class _TwoArgJsonStringClient:
+        def __init__(self, raw_json: str) -> None:
+            self._raw_json = raw_json
+            self.calls: list[tuple[str, str]] = []
+
+        def complete_json(self, system_prompt: str, user_prompt: str) -> str:
+            self.calls.append((system_prompt, user_prompt))
+            return self._raw_json
+
+        complete = complete_json
+
+    # 1. Exact Groq JSON output with undeclared inserted catalogue unit ("packet" for "chai patti")
+    groq_payload = json.dumps(
+        {
+            "corrected_text": "Usman Tariq ko 1 kilo chini, 1 packet chai patti, 1 kilo dut",
+            "changes": [
+                {"from_word": "Usman", "to_word": "Usman Tariq", "reason": "customer alias"},
+                {"from_word": "chai", "to_word": "chai patti", "reason": "item alias"},
+            ],
+            "unknown_words": ["dut"],
+        }
+    )
+    client = _TwoArgJsonStringClient(groq_payload)
+    orig = "Usman ko 1 kilo chini, 1 chai, 1 kilo dut"
+    res = rewrite_command(ui_conn, client, orig)
+
+    assert len(client.calls) == 1
+    assert res.error is None
+    assert res.corrected_text == "Usman Tariq ko 1 kilo chini, 1 packet chai patti, 1 kilo dut"
+    assert ("Usman", "Usman Tariq") in [(c.from_word, c.to_word) for c in res.changes]
+    assert ("chai", "chai patti") in [(c.from_word, c.to_word) for c in res.changes]
+    assert any(c.to_word == "packet" for c in res.changes)
+    assert "dut" in res.unknown_words
+
+    # 2. Same-canonical-unit normalization ("kilo" -> "kg") when another "kilo" follows later
+    multi_kilo_client = _TwoArgJsonStringClient(
+        json.dumps(
+            {
+                "corrected_text": "Usman ko 1 kg chini, 1 chai patti, 1 kilo dut",
+                "changes": [
+                    {"from_word": "kilo", "to_word": "kg", "reason": "unit mismatch"},
+                    {"from_word": "chai", "to_word": "chai patti", "reason": "item name correction"},
+                ],
+                "unknown_words": ["dut"],
+            }
+        )
+    )
+    res_syn = rewrite_command(ui_conn, multi_kilo_client, orig)
+    assert res_syn.error is None
+    assert res_syn.corrected_text == "Usman ko 1 kg chini, 1 chai patti, 1 kilo dut"
+    assert ("kilo", "kg") in [(c.from_word, c.to_word) for c in res_syn.changes]
+    assert ("chai", "chai patti") in [(c.from_word, c.to_word) for c in res_syn.changes]
+
+    # 3. Invalid inserted unit ("litre" for kg item "chawal") is still rejected
+    bad_insert_client = _TwoArgJsonStringClient(
+        json.dumps(
+            {
+                "corrected_text": "Ali ko 2 litre chawal udhaar",
+                "changes": [],
+                "unknown_words": [],
+            }
+        )
+    )
+    res_bad = rewrite_command(ui_conn, bad_insert_client, "Ali ko 2 chawal udhaar")
+    assert res_bad.error is not None
+    assert res_bad.corrected_text == "Ali ko 2 chawal udhaar"

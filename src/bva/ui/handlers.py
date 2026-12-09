@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, ValidationError as PydanticValidationError
 
 from bva.agent import run_agent
 from bva.asr import MAX_AUDIO_BYTES, Transcriber, build_shop_glossary
@@ -18,19 +23,26 @@ from bva.mcp_server.tools import (
     confirm_undo_proposal,
 )
 from bva.nlp.parser import WRITE_INTENTS, ParsedCommand, proposal_from_parsed
+from bva.nlp.resolver import resolve_customer, resolve_item
 from bva.services import (
     ConfirmProposalResult,
+    Item,
     LedgerError,
+    NotFoundError,
     Proposal,
     ProposalStore,
+    Transaction,
     TransactionResult,
     cancel_proposal,
     confirm_proposal,
+    get_customer,
     get_customer_balance,
     get_daily_summary,
     get_item,
+    get_transaction,
     list_customers,
     list_items,
+    list_transactions_between,
     search_customers,
     search_items,
     undo_last_transaction,
@@ -109,6 +121,377 @@ class StockItemRow:
     is_low_stock: bool
 
 
+@dataclass(frozen=True, slots=True)
+class CustomerLedgerEntryRow:
+    """Display row for a customer's ledger history in the Balances tab."""
+
+    transaction_id: int
+    date_str: str
+    description: str
+    amount: int
+    running_balance: int
+    tx_type: str
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionEntryRow:
+    """Display row for a cash entry in the Today's Collection tab."""
+
+    transaction_id: int
+    time_str: str
+    customer_name: str
+    description: str
+    amount: int
+    tx_type: str
+
+
+@dataclass(frozen=True, slots=True)
+class TodaysCollectionView:
+    """Summary and itemized entries for the Today's Collection tab."""
+
+    date: str
+    total_collection: int
+    cash_sales: int
+    payments_received: int
+    has_reversal_today: bool
+    entries: tuple[CollectionEntryRow, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FuzzySuggestion:
+    """Confirmed-only fuzzy correction suggestion for a token in a command."""
+
+    token: str
+    entity_kind: Literal["customer", "item"]
+    candidates: tuple[str, ...]
+    score: float
+
+
+@dataclass(frozen=True, slots=True)
+class CorrectionResult:
+    """Outcome of LLM-proposed spelling corrections (suggestions only, never auto-applied)."""
+
+    corrections: tuple[tuple[str, str, str], ...] = ()
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RewriteChange:
+    """Single visible word/unit change performed by rewrite_command."""
+
+    from_word: str
+    to_word: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class RewriteResult:
+    """Outcome of one-call LLM command rewrite with visible changes and unknown words."""
+
+    original_text: str
+    corrected_text: str
+    changes: tuple[RewriteChange, ...] = ()
+    unknown_words: tuple[str, ...] = ()
+    error: str | None = None
+
+
+class _LLMCorrectionItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    from_word: str
+    to_word: str
+    reason: str = ""
+
+
+class _LLMCorrectionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    corrections: list[_LLMCorrectionItem] = []
+
+
+class _LLMRewritePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    corrected_text: str
+    changes: list[_LLMCorrectionItem] = []
+    unknown_words: list[str] = []
+
+
+_REWRITE_SYSTEM_PROMPT = (
+    "You are a Roman-Urdu voice-transcript correction assistant for a Pakistani kiryana shop.\n"
+    "Rules:\n"
+    "1. Rewrite the command into a corrected form in one call, fixing obvious transcription errors "
+    "for customer and item names using ONLY the provided catalogue names.\n"
+    "2. Never change any numbers or quantities.\n"
+    "3. Do not insert a unit where none was spoken. Only change a spoken unit if the matched catalogue "
+    "item has a single different catalogue unit, and list every unit change in changes.\n"
+    "4. Every to_word must be from the provided catalogue names/units or a common Roman-Urdu word kept as spoken.\n"
+    "5. Leave any unknown customer or item word unchanged in corrected_text and include it in unknown_words.\n"
+    "6. Never output prices, totals, or stock.\n"
+    "7. Return JSON only matching: "
+    '{"corrected_text": "...", "changes": [{"from_word": "...", "to_word": "...", "reason": "..."}], '
+    '"unknown_words": ["..."]}.'
+)
+
+_UNIT_CANONICAL: dict[str, str] = {
+    "kilo": "kg",
+    "kilogram": "kg",
+    "kg": "kg",
+    "kgs": "kg",
+    "gram": "gram",
+    "gm": "gram",
+    "g": "gram",
+    "litre": "litre",
+    "liter": "litre",
+    "ltr": "litre",
+    "ml": "ml",
+    "dozen": "dozen",
+    "darjan": "dozen",
+    "packet": "packet",
+    "pack": "packet",
+    "pkt": "packet",
+    "pkts": "packet",
+    "piece": "piece",
+    "pcs": "piece",
+    "seer": "seer",
+}
+
+
+_CORRECTION_SYSTEM_PROMPT = (
+    "You are a spelling-correction assistant for Pakistani kiryana shop voice transcripts.\n"
+    "Rules:\n"
+    "1. Only correct obvious transcription errors of Roman-Urdu words.\n"
+    "2. Never change numbers, units, or quantities.\n"
+    "3. Never add or remove words.\n"
+    "4. Only propose a to_word that appears verbatim in the provided catalogue_names list.\n"
+    "5. Never output prices, totals, or stock values.\n"
+    "6. Return JSON only matching: "
+    '{"corrections": [{"from_word": "...", "to_word": "...", "reason": "..."}]}. '
+    'If no correction is needed, return {"corrections": []}.'
+)
+
+_UNIT_WORDS: frozenset[str] = frozenset(
+    {
+        "kilo",
+        "kilogram",
+        "kg",
+        "kgs",
+        "gram",
+        "gm",
+        "g",
+        "litre",
+        "liter",
+        "ltr",
+        "ml",
+        "dozen",
+        "darjan",
+        "packet",
+        "pack",
+        "pkt",
+        "pkts",
+        "piece",
+        "pcs",
+        "seer",
+    }
+)
+
+_NUMBER_WORDS: frozenset[str] = frozenset(
+    {
+        "adha",
+        "paav",
+        "pao",
+        "sawa",
+        "dedh",
+        "dhai",
+        "sadhe",
+        "paune",
+        "ek",
+        "do",
+        "teen",
+        "char",
+        "paanch",
+        "che",
+        "saat",
+        "aath",
+        "nau",
+        "das",
+        "bees",
+        "sau",
+        "hazar",
+    }
+)
+
+_NUMERIC_RE = re.compile(r"^\d+(?:\.\d+)?$")
+
+
+_PKT = timezone(timedelta(hours=5), name="PKT")
+
+_FUZZY_STOPWORDS: frozenset[str] = frozenset(
+    {
+        # Postpositions / conjunctions / pronouns
+        "ko",
+        "ka",
+        "ke",
+        "ki",
+        "k",
+        "ky",
+        "mein",
+        "may",
+        "me",
+        "main",
+        "mai",
+        "aur",
+        "or",
+        "and",
+        "se",
+        "ne",
+        "par",
+        "pe",
+        "per",
+        "ye",
+        "yeh",
+        "wo",
+        "woh",
+        "mera",
+        "meri",
+        "apna",
+        # Payment / intent cues
+        "cash",
+        "naqad",
+        "nakad",
+        "udhaar",
+        "udhar",
+        "credit",
+        "khate",
+        "khatay",
+        "khaatay",
+        "khata",
+        "naam",
+        "paid",
+        "payment",
+        "wasool",
+        "wusool",
+        "jama",
+        "stock",
+        "balance",
+        "hisab",
+        "summary",
+        "daily",
+        "total",
+        "sale",
+        "sales",
+        "purchase",
+        "undo",
+        "wapis",
+        "cancel",
+        # Units
+        "kilo",
+        "kilogram",
+        "kg",
+        "kgs",
+        "gram",
+        "gm",
+        "g",
+        "litre",
+        "liter",
+        "ltr",
+        "ml",
+        "dozen",
+        "darjan",
+        "packet",
+        "pack",
+        "pkt",
+        "pkts",
+        "piece",
+        "pcs",
+        "seer",
+        # Verbs / auxiliaries
+        "do",
+        "de",
+        "dena",
+        "dein",
+        "diya",
+        "diye",
+        "likh",
+        "likho",
+        "lo",
+        "le",
+        "lena",
+        "liya",
+        "liye",
+        "kar",
+        "karo",
+        "kardo",
+        "hai",
+        "hain",
+        "tha",
+        "the",
+        "thi",
+        "ho",
+        "hua",
+        "huwa",
+        "hogya",
+        "gaya",
+        "gya",
+        "bana",
+        "banaya",
+        "becha",
+        "beche",
+        "bech",
+        "khareeda",
+        "khareede",
+        "khareed",
+        "kharida",
+        "kharide",
+        "mile",
+        "mila",
+        "aaya",
+        "daal",
+        "add",
+        # Questions / time / fillers / currency / numbers
+        "kitna",
+        "kitni",
+        "kitne",
+        "kya",
+        "aaj",
+        "kal",
+        "haan",
+        "nahi",
+        "yr",
+        "yaar",
+        "bhai",
+        "sahab",
+        "zara",
+        "acha",
+        "rupay",
+        "rupees",
+        "rs",
+        "pkr",
+        "maal",
+        "adha",
+        "paav",
+        "pao",
+        "sawa",
+        "dedh",
+        "dhai",
+        "sadhe",
+        "paune",
+        "ek",
+        "teen",
+        "char",
+        "paanch",
+        "che",
+        "saat",
+        "aath",
+        "nau",
+        "das",
+        "bees",
+        "sau",
+        "hazar",
+    }
+)
+
+
 _UNIT_WORD_PATTERN = (
     r"(?:kilo|kilogram|kgs|kg|gram|gm|g|litre|liter|ltr|ml|dozen|darjan|packet|pack|pkt|pkts|piece|pcs|seer)"
 )
@@ -144,6 +527,744 @@ def build_followup_phrase(original_text: str, answer_text: str) -> str:
             return updated
 
     return f"{orig} {ans}"
+
+
+def apply_word_replacement(command_text: str, target: str, replacement: str) -> str:
+    """Replace target word/phrase in command_text (case-insensitive) without mutating inputs."""
+    cleaned_target = target.strip()
+    cleaned_replacement = replacement.strip()
+    if not cleaned_target or not cleaned_replacement:
+        return command_text
+    pattern = re.compile(
+        rf"(?<!\w){re.escape(cleaned_target)}(?!\w)",
+        re.IGNORECASE,
+    )
+    updated, count = pattern.subn(cleaned_replacement, command_text, count=1)
+    if count > 0:
+        return updated
+    return command_text
+
+
+def build_resubmit_phrase(
+    current_command_text: str,
+    answer_text: str,
+    *,
+    item_name: str | None = None,
+) -> str:
+    """Build re-submit phrase from the current command box text.
+
+    When ``item_name`` is provided and ``answer_text`` is a unit answer (e.g.
+    ``"2 litre"``), only the unit immediately associated with that item is
+    replaced; otherwise delegates to ``build_followup_phrase``.
+    """
+    current = current_command_text.strip()
+    ans = answer_text.strip()
+    if not current:
+        return ans
+    if not ans:
+        return current
+
+    if item_name:
+        unit_match = _ANSWER_UNIT_RE.match(ans)
+        cleaned_item = item_name.strip()
+        if unit_match and cleaned_item:
+            ans_qty, ans_unit = unit_match.group(1), unit_match.group(2)
+            # Match "<qty?> <unit> <item_name>"
+            before_item_re = re.compile(
+                rf"\b(?:(\d+(?:\.\d+)?)\s+)?({_UNIT_WORD_PATTERN})\b(\s+{re.escape(cleaned_item)}\b)",
+                re.IGNORECASE,
+            )
+
+            def _replace_before(match: re.Match[str]) -> str:
+                qty = ans_qty or match.group(1)
+                unit_part = f"{qty} {ans_unit}" if qty else ans_unit
+                return f"{unit_part}{match.group(3)}"
+
+            updated, count = before_item_re.subn(_replace_before, current, count=1)
+            if count > 0:
+                return updated
+
+            # Match "<item_name> <qty?> <unit>"
+            after_item_re = re.compile(
+                rf"(\b{re.escape(cleaned_item)}\s+)(?:(\d+(?:\.\d+)?)\s+)?({_UNIT_WORD_PATTERN})\b",
+                re.IGNORECASE,
+            )
+
+            def _replace_after(match: re.Match[str]) -> str:
+                qty = ans_qty or match.group(2)
+                unit_part = f"{qty} {ans_unit}" if qty else ans_unit
+                return f"{match.group(1)}{unit_part}"
+
+            updated, count = after_item_re.subn(_replace_after, current, count=1)
+            if count > 0:
+                return updated
+
+    return build_followup_phrase(current, ans)
+
+
+def find_fuzzy_suggestions(
+    conn: sqlite3.Connection,
+    command_text: str,
+    *,
+    threshold: float = 80.0,
+) -> list[FuzzySuggestion]:
+    """Return confirmed-only fuzzy correction suggestions for unknown words in command_text.
+
+    Skips stopwords, numeric tokens, and tokens already exact-matched against
+    known customer or item names/aliases (including 2-word exact entity names).
+    Candidates are deduplicated; if both customers and items match the same
+    token, two separate ``FuzzySuggestion`` entries (one per ``entity_kind``)
+    are returned rather than a mixed list.
+    """
+    tokens = re.findall(r"[A-Za-z0-9]+", command_text)
+    if not tokens:
+        return []
+
+    # Mark token indices already part of an exact 2-word customer or item name/alias
+    exact_indices: set[int] = set()
+    for i in range(len(tokens) - 1):
+        bigram = f"{tokens[i]} {tokens[i + 1]}"
+        if (
+            resolve_customer(conn, bigram, fuzzy_threshold=threshold).status == "exact"
+            or resolve_item(conn, bigram, fuzzy_threshold=threshold).status == "exact"
+        ):
+            exact_indices.add(i)
+            exact_indices.add(i + 1)
+
+    suggestions: list[FuzzySuggestion] = []
+    seen_tokens: set[str] = set()
+
+    for idx, token in enumerate(tokens):
+        if idx in exact_indices:
+            continue
+        token_cf = token.casefold()
+        if (
+            len(token_cf) < 2
+            or token_cf.isdigit()
+            or token_cf in _FUZZY_STOPWORDS
+            or token_cf in seen_tokens
+        ):
+            continue
+        seen_tokens.add(token_cf)
+
+        cust_res = resolve_customer(conn, token, fuzzy_threshold=threshold)
+        item_res = resolve_item(conn, token, fuzzy_threshold=threshold)
+
+        # Skip if the token already matches a known customer or item exactly
+        if cust_res.status == "exact" or item_res.status == "exact":
+            continue
+
+        for kind, res in (("customer", cust_res), ("item", item_res)):
+            if res.status == "fuzzy" and res.match is not None and res.score >= threshold:
+                deduped = tuple(dict.fromkeys([res.match.name]))
+                suggestions.append(
+                    FuzzySuggestion(
+                        token=token,
+                        entity_kind=kind,
+                        candidates=deduped,
+                        score=res.score,
+                    )
+                )
+            elif res.status == "ambiguous" and res.candidates and res.score >= threshold:
+                deduped = tuple(dict.fromkeys(c.name for c in res.candidates))
+                suggestions.append(
+                    FuzzySuggestion(
+                        token=token,
+                        entity_kind=kind,
+                        candidates=deduped,
+                        score=res.score,
+                    )
+                )
+
+    return suggestions
+
+
+def _strip_json_fences(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
+def _is_number_or_unit(word: str) -> bool:
+    tokens = re.findall(r"[A-Za-z0-9.]+", word.strip().casefold())
+    if not tokens:
+        return True
+    for tok in tokens:
+        if _NUMERIC_RE.match(tok) or tok in _NUMBER_WORDS or tok in _UNIT_WORDS:
+            return True
+    return False
+
+
+def get_catalogue_names(conn: sqlite3.Connection) -> tuple[str, ...]:
+    """Return deduplicated customer and item names/aliases via read-only services."""
+    names: list[str] = []
+    for cust in list_customers(conn):
+        names.append(cust.name)
+        names.extend(cust.aliases)
+    for item in list_items(conn):
+        names.append(item.name)
+        names.extend(item.aliases)
+    return tuple(dict.fromkeys(n.strip() for n in names if n and n.strip()))
+
+
+def suggest_corrections(
+    llm_client: LLMClient | None,
+    command_text: str,
+    catalogue_names: Sequence[str],
+) -> CorrectionResult:
+    """Ask the LLM for confirmed-only transcription corrections against catalogue_names.
+
+    Validates LLM JSON strictly with Pydantic (extra='forbid'), enforces whole-word
+    case-insensitive matching for ``from_word``, requires ``to_word`` to appear in
+    ``catalogue_names``, rejects number/unit changes, and treats ``reason`` as
+    display-only. Never raises: any failure returns empty corrections with ``error``.
+    """
+    if llm_client is None:
+        return CorrectionResult(corrections=(), error="LLM client is not configured.")
+
+    cleaned_cmd = command_text.strip()
+    if not cleaned_cmd:
+        return CorrectionResult(corrections=(), error=None)
+
+    catalogue_by_cf: dict[str, str] = {}
+    for name in catalogue_names:
+        cleaned = name.strip()
+        if cleaned and cleaned.casefold() not in catalogue_by_cf:
+            catalogue_by_cf[cleaned.casefold()] = cleaned
+
+    if not catalogue_by_cf:
+        return CorrectionResult(corrections=(), error=None)
+
+    user_prompt = json.dumps(
+        {
+            "command_text": cleaned_cmd,
+            "catalogue_names": list(catalogue_by_cf.values()),
+        },
+        ensure_ascii=False,
+    )
+
+    try:
+        complete_fn = getattr(llm_client, "complete_json", None) or llm_client.complete
+        raw_response = complete_fn(_CORRECTION_SYSTEM_PROMPT, user_prompt)
+    except Exception as exc:
+        return CorrectionResult(corrections=(), error=str(exc))
+
+    try:
+        parsed_json = json.loads(_strip_json_fences(raw_response))
+    except Exception as exc:
+        return CorrectionResult(corrections=(), error=f"Invalid JSON from LLM: {exc}")
+
+    try:
+        payload = _LLMCorrectionPayload.model_validate(parsed_json)
+    except PydanticValidationError as exc:
+        return CorrectionResult(corrections=(), error=f"Invalid correction schema: {exc}")
+
+    accepted: list[tuple[str, str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    for entry in payload.corrections:
+        from_word = entry.from_word.strip()
+        to_word_raw = entry.to_word.strip()
+        reason = entry.reason.strip()
+
+        if not from_word or not to_word_raw:
+            continue
+        if from_word.casefold() == to_word_raw.casefold():
+            continue
+        if _is_number_or_unit(from_word) or _is_number_or_unit(to_word_raw):
+            continue
+
+        canonical_to = catalogue_by_cf.get(to_word_raw.casefold())
+        if canonical_to is None:
+            continue
+
+        # Whole-word, case-insensitive match required in command_text
+        if not re.search(
+            rf"(?<!\w){re.escape(from_word)}(?!\w)",
+            cleaned_cmd,
+            re.IGNORECASE,
+        ):
+            continue
+
+        pair_key = (from_word.casefold(), canonical_to.casefold())
+        if pair_key in seen_pairs:
+            continue
+        seen_pairs.add(pair_key)
+        accepted.append((from_word, canonical_to, reason))
+
+    return CorrectionResult(corrections=tuple(accepted), error=None)
+
+
+def _extract_quantity_sequence(text: str) -> list[str]:
+    """Extract ordered numeric tokens and Roman-Urdu number words from text."""
+    seq: list[str] = []
+    for tok in re.findall(r"[A-Za-z0-9]+(?:\.[0-9]+)?", text.casefold()):
+        if _NUMERIC_RE.match(tok):
+            seq.append(format(Decimal(tok).normalize(), "f"))
+        elif tok in _NUMBER_WORDS:
+            seq.append(tok)
+    return seq
+
+
+def _canonical_unit(word: str) -> str | None:
+    return _UNIT_CANONICAL.get(word.strip().casefold())
+
+
+def _build_item_term_units(
+    items: Sequence[Item],
+) -> tuple[dict[str, set[str]], dict[str, str]]:
+    """Map normalized catalogue item term -> (set of canonical units, canonical item name)."""
+    term_units: dict[str, set[str]] = {}
+    term_names: dict[str, str] = {}
+    for item in items:
+        canon_item_unit = _canonical_unit(item.unit) or item.unit.strip().casefold()
+        for term in (item.name, *item.aliases):
+            t_cf = " ".join(term.strip().casefold().split())
+            if t_cf:
+                term_units.setdefault(t_cf, set()).add(canon_item_unit)
+                term_names.setdefault(t_cf, item.name)
+    return term_units, term_names
+
+
+def _matched_item_for_unit_span(
+    text: str,
+    start: int,
+    end: int,
+    items: Sequence[Item],
+) -> str | None:
+    """Return canonical item name if unit at text[start:end] pairs with an item whose sole unit matches."""
+    unit_canon = _canonical_unit(text[start:end])
+    if unit_canon is None:
+        return None
+
+    term_units, term_names = _build_item_term_units(items)
+    sorted_terms = sorted(term_units, key=len, reverse=True)
+
+    after = text[end:]
+    for term_cf in sorted_terms:
+        if re.search(rf"^\s+{re.escape(term_cf)}(?!\w)", after, re.IGNORECASE):
+            return term_names[term_cf] if term_units[term_cf] == {unit_canon} else None
+
+    before = text[:start]
+    num_words_alt = "|".join(re.escape(w) for w in _NUMBER_WORDS)
+    for term_cf in sorted_terms:
+        if re.search(
+            rf"(?<!\w){re.escape(term_cf)}\s+(?:(?:\d+(?:\.\d+)?|{num_words_alt})\s+)?$",
+            before,
+            re.IGNORECASE,
+        ):
+            return term_names[term_cf] if term_units[term_cf] == {unit_canon} else None
+
+    return None
+
+
+def _is_unit_valid_for_adjacent_item(
+    corrected_text: str,
+    unit_word: str,
+    items: Sequence[Item],
+) -> bool:
+    """Return True if unit_word appears in corrected_text paired with a matching single-unit catalogue item."""
+    if _canonical_unit(unit_word) is None:
+        return False
+    matches = list(
+        re.finditer(rf"(?<!\w){re.escape(unit_word)}(?!\w)", corrected_text, re.IGNORECASE)
+    )
+    return bool(matches) and any(
+        _matched_item_for_unit_span(corrected_text, m.start(), m.end(), items) is not None
+        for m in matches
+    )
+
+
+def _is_valid_catalogue_unit_change(
+    corrected_text: str,
+    from_word: str,
+    to_word: str,
+    items: Sequence[Item],
+) -> bool:
+    """Allow a unit change (including synonym normalization like kilo -> kg) when paired item's sole unit matches."""
+    from_canon = _canonical_unit(from_word)
+    to_canon = _canonical_unit(to_word)
+    if from_canon is None or to_canon is None:
+        return False
+    return _is_unit_valid_for_adjacent_item(corrected_text, to_word, items)
+
+
+def _align_bucket_units(
+    orig_bucket: Sequence[re.Match[str]],
+    corr_bucket: Sequence[re.Match[str]],
+) -> list[tuple[re.Match[str] | None, re.Match[str]]]:
+    """Align orig_bucket (len m) to corr_bucket (len n, m <= n) without deleting any original unit."""
+    m = len(orig_bucket)
+    n = len(corr_bucket)
+    inf = float("inf")
+    dp = [[inf] * (n + 1) for _ in range(m + 1)]
+    back: list[list[str]] = [[""] * (n + 1) for _ in range(m + 1)]
+    dp[0][0] = 0.0
+    for j in range(1, n + 1):
+        dp[0][j] = j * 1.0
+        back[0][j] = "I"
+
+    for i in range(1, m + 1):
+        o_word = orig_bucket[i - 1].group(0)
+        o_cf = o_word.casefold()
+        o_canon = _canonical_unit(o_word)
+        for j in range(i, n + 1):
+            c_word = corr_bucket[j - 1].group(0)
+            c_cf = c_word.casefold()
+            if o_cf == c_cf:
+                sub_cost = 0.0
+            elif o_canon == _canonical_unit(c_word):
+                sub_cost = 0.5
+            else:
+                sub_cost = 1.0
+
+            match_total = dp[i - 1][j - 1] + sub_cost
+            ins_total = dp[i][j - 1] + 1.0
+            if match_total <= ins_total:
+                dp[i][j] = match_total
+                back[i][j] = "M"
+            else:
+                dp[i][j] = ins_total
+                back[i][j] = "I"
+
+    pairs: list[tuple[re.Match[str] | None, re.Match[str]]] = []
+    i, j = m, n
+    while j > 0:
+        if i > 0 and back[i][j] == "M":
+            pairs.append((orig_bucket[i - 1], corr_bucket[j - 1]))
+            i -= 1
+            j -= 1
+        else:
+            pairs.append((None, corr_bucket[j - 1]))
+            j -= 1
+    pairs.reverse()
+    return pairs
+
+
+def rewrite_command(
+    conn: sqlite3.Connection,
+    llm_client: LLMClient | None,
+    command_text: str,
+) -> RewriteResult:
+    """Rewrite a shopkeeper command in one LLM call with strict Pydantic & catalogue guardrails.
+
+    Uses only ``list_customers`` and ``list_items`` (names, aliases, and units; never
+    prices, totals, or stock). Enforces unchanged quantities, allows unit changes only
+    when the paired catalogue item's sole unit equals the proposed unit, keeps words
+    outside the catalogue and fixed Roman-Urdu stopword list in ``unknown_words``,
+    and returns ``original_text`` unchanged with ``error`` on any failure.
+    """
+    if llm_client is None:
+        return RewriteResult(
+            original_text=command_text,
+            corrected_text=command_text,
+            error="LLM client is not configured.",
+        )
+
+    cleaned_cmd = command_text.strip()
+    if not cleaned_cmd:
+        return RewriteResult(
+            original_text=command_text,
+            corrected_text=command_text,
+            error=None,
+        )
+
+    customers = list_customers(conn)
+    items = list_items(conn)
+
+    catalogue_names: set[str] = set()
+    catalogue_word_tokens: set[str] = set()
+    for cust in customers:
+        for term in (cust.name, *cust.aliases):
+            t_cf = " ".join(term.strip().casefold().split())
+            if t_cf:
+                catalogue_names.add(t_cf)
+                catalogue_word_tokens.update(re.findall(r"[a-z0-9]+", t_cf))
+    for item in items:
+        for term in (item.name, *item.aliases):
+            t_cf = " ".join(term.strip().casefold().split())
+            if t_cf:
+                catalogue_names.add(t_cf)
+                catalogue_word_tokens.update(re.findall(r"[a-z0-9]+", t_cf))
+
+    user_prompt = json.dumps(
+        {
+            "command_text": cleaned_cmd,
+            "customers": [
+                {"name": c.name, "aliases": list(c.aliases)} for c in customers
+            ],
+            "items": [
+                {"name": it.name, "aliases": list(it.aliases), "unit": it.unit}
+                for it in items
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+    try:
+        complete_fn = getattr(llm_client, "complete_json", None) or llm_client.complete
+        raw_response = complete_fn(_REWRITE_SYSTEM_PROMPT, user_prompt)
+    except Exception as exc:
+        return RewriteResult(
+            original_text=command_text,
+            corrected_text=command_text,
+            error=str(exc),
+        )
+
+    try:
+        parsed_json = json.loads(_strip_json_fences(raw_response))
+    except Exception as exc:
+        return RewriteResult(
+            original_text=command_text,
+            corrected_text=command_text,
+            error=f"Invalid JSON from LLM: {exc}",
+        )
+
+    try:
+        payload = _LLMRewritePayload.model_validate(parsed_json)
+    except PydanticValidationError as exc:
+        return RewriteResult(
+            original_text=command_text,
+            corrected_text=command_text,
+            error=f"Invalid rewrite schema: {exc}",
+        )
+
+    corrected = payload.corrected_text.strip()
+    if not corrected:
+        return RewriteResult(
+            original_text=command_text,
+            corrected_text=command_text,
+            error="LLM returned empty corrected_text.",
+        )
+
+    # Guardrail 1: Quantities/numbers must remain identical
+    if _extract_quantity_sequence(cleaned_cmd) != _extract_quantity_sequence(corrected):
+        return RewriteResult(
+            original_text=command_text,
+            corrected_text=command_text,
+            error="Rewrite rejected: numbers or quantities were modified.",
+        )
+
+    # Guardrail 2: Validate every reported change
+    validated_changes: list[RewriteChange] = []
+    pending_insert_unit_reasons: dict[str, str] = {}
+    for ch in payload.changes:
+        from_w = ch.from_word.strip()
+        to_w = ch.to_word.strip()
+        reason = ch.reason.strip()
+        if not to_w:
+            continue
+        if not from_w or from_w.casefold() in {"(none)", "none", "-"}:
+            if _canonical_unit(to_w) is not None:
+                if not _is_unit_valid_for_adjacent_item(corrected, to_w, items):
+                    return RewriteResult(
+                        original_text=command_text,
+                        corrected_text=command_text,
+                        error=(
+                            f"Rewrite rejected: inserted unit {to_w!r} "
+                            "does not match a catalogue item's unit."
+                        ),
+                    )
+                pending_insert_unit_reasons[to_w.casefold()] = reason
+                continue
+            if not from_w:
+                continue
+        if from_w.casefold() == to_w.casefold():
+            continue
+
+        # Whole-word check in original text
+        if not re.search(
+            rf"(?<!\w){re.escape(from_w)}(?!\w)", cleaned_cmd, re.IGNORECASE
+        ):
+            return RewriteResult(
+                original_text=command_text,
+                corrected_text=command_text,
+                error=f"Rewrite rejected: {from_w!r} not found as whole word in original text.",
+            )
+
+        from_is_unit = _canonical_unit(from_w) is not None
+        to_is_unit = _canonical_unit(to_w) is not None
+        if from_is_unit or to_is_unit:
+            if not _is_valid_catalogue_unit_change(corrected, from_w, to_w, items):
+                return RewriteResult(
+                    original_text=command_text,
+                    corrected_text=command_text,
+                    error=(
+                        f"Rewrite rejected: unit change {from_w!r} -> {to_w!r} "
+                        "does not match the catalogue item's unit."
+                    ),
+                )
+            validated_changes.append(
+                RewriteChange(from_word=from_w, to_word=to_w, reason=reason)
+            )
+            continue
+
+        to_cf = " ".join(to_w.casefold().split())
+        if to_cf in catalogue_names or to_cf in _FUZZY_STOPWORDS:
+            validated_changes.append(
+                RewriteChange(from_word=from_w, to_word=to_w, reason=reason)
+            )
+            continue
+
+        # Allow combined "<valid_unit> <catalogue_item>" in changes and split out unit + item changes
+        to_parts = to_w.split(maxsplit=1)
+        if len(to_parts) == 2 and _canonical_unit(to_parts[0]) is not None:
+            to_unit_raw, to_item_raw = to_parts[0], to_parts[1]
+            to_item_cf = " ".join(to_item_raw.casefold().split())
+            if to_item_cf in catalogue_names:
+                from_parts = from_w.split(maxsplit=1)
+                if len(from_parts) == 2 and _canonical_unit(from_parts[0]) is not None:
+                    if not _is_valid_catalogue_unit_change(
+                        corrected, from_parts[0], to_unit_raw, items
+                    ):
+                        return RewriteResult(
+                            original_text=command_text,
+                            corrected_text=command_text,
+                            error=(
+                                f"Rewrite rejected: unit change {from_parts[0]!r} -> {to_unit_raw!r} "
+                                "does not match the catalogue item's unit."
+                            ),
+                        )
+                    if from_parts[1].casefold() != to_item_raw.casefold():
+                        validated_changes.append(
+                            RewriteChange(
+                                from_word=from_parts[1], to_word=to_item_raw, reason=reason
+                            )
+                        )
+                    if from_parts[0].casefold() != to_unit_raw.casefold():
+                        validated_changes.append(
+                            RewriteChange(
+                                from_word=from_parts[0], to_word=to_unit_raw, reason=reason
+                            )
+                        )
+                    continue
+                if _is_unit_valid_for_adjacent_item(corrected, to_unit_raw, items):
+                    if from_w.casefold() != to_item_raw.casefold():
+                        validated_changes.append(
+                            RewriteChange(
+                                from_word=from_w, to_word=to_item_raw, reason=reason
+                            )
+                        )
+                    pending_insert_unit_reasons[to_unit_raw.casefold()] = reason
+                    continue
+
+        return RewriteResult(
+            original_text=command_text,
+            corrected_text=command_text,
+            error=f"Rewrite rejected: {to_w!r} is not in catalogue or stopwords.",
+        )
+
+    # Guardrail 3: Validate every changed/inserted unit token in corrected_text and ensure it is in changes
+    orig_buckets: dict[int, list[re.Match[str]]] = {}
+    for m in re.finditer(r"[A-Za-z]+", cleaned_cmd):
+        if _canonical_unit(m.group(0)) is not None:
+            q_idx = len(_extract_quantity_sequence(cleaned_cmd[: m.start()]))
+            orig_buckets.setdefault(q_idx, []).append(m)
+
+    corr_buckets: dict[int, list[re.Match[str]]] = {}
+    for m in re.finditer(r"[A-Za-z]+", corrected):
+        if _canonical_unit(m.group(0)) is not None:
+            q_idx = len(_extract_quantity_sequence(corrected[: m.start()]))
+            corr_buckets.setdefault(q_idx, []).append(m)
+
+    declared_unit_pairs: set[tuple[str, str]] = {
+        (c.from_word.casefold(), c.to_word.casefold())
+        for c in validated_changes
+        if _canonical_unit(c.to_word) is not None
+    }
+    for q_idx in sorted(set(orig_buckets) | set(corr_buckets)):
+        o_list = orig_buckets.get(q_idx, [])
+        c_list = corr_buckets.get(q_idx, [])
+        if len(o_list) > len(c_list):
+            return RewriteResult(
+                original_text=command_text,
+                corrected_text=command_text,
+                error="Rewrite rejected: spoken unit was removed.",
+            )
+        for orig_m, corr_m in _align_bucket_units(o_list, c_list):
+            corr_u = corr_m.group(0)
+            if orig_m is not None:
+                orig_u = orig_m.group(0)
+                if orig_u.casefold() == corr_u.casefold():
+                    continue
+                matched_item = _matched_item_for_unit_span(
+                    corrected, corr_m.start(), corr_m.end(), items
+                )
+                if matched_item is None:
+                    return RewriteResult(
+                        original_text=command_text,
+                        corrected_text=command_text,
+                        error=(
+                            f"Rewrite rejected: unit change {orig_u!r} -> {corr_u!r} "
+                            "does not match the catalogue item's unit."
+                        ),
+                    )
+                pair_key = (orig_u.casefold(), corr_u.casefold())
+                if pair_key not in declared_unit_pairs:
+                    declared_unit_pairs.add(pair_key)
+                    validated_changes.append(
+                        RewriteChange(
+                            from_word=orig_u,
+                            to_word=corr_u,
+                            reason=f"catalogue unit for {matched_item}",
+                        )
+                    )
+            else:
+                matched_item = _matched_item_for_unit_span(
+                    corrected, corr_m.start(), corr_m.end(), items
+                )
+                if matched_item is None:
+                    return RewriteResult(
+                        original_text=command_text,
+                        corrected_text=command_text,
+                        error=(
+                            f"Rewrite rejected: inserted unit {corr_u!r} "
+                            "does not match a catalogue item's unit."
+                        ),
+                    )
+                ins_reason = (
+                    pending_insert_unit_reasons.get(corr_u.casefold())
+                    or f"catalogue unit for {matched_item}"
+                )
+                validated_changes.append(
+                    RewriteChange(from_word="(none)", to_word=corr_u, reason=ins_reason)
+                )
+
+    # Guardrail 4: Collect unknown words (not in catalogue, not in fixed stopwords, not numeric)
+    unknowns: list[str] = []
+    seen_unknown_cf: set[str] = set()
+    for w in payload.unknown_words:
+        cleaned_w = w.strip()
+        if cleaned_w and cleaned_w.casefold() not in seen_unknown_cf:
+            seen_unknown_cf.add(cleaned_w.casefold())
+            unknowns.append(cleaned_w)
+
+    for tok in re.findall(r"[A-Za-z0-9]+", corrected):
+        tok_cf = tok.casefold()
+        if (
+            len(tok_cf) < 2
+            or tok_cf.isdigit()
+            or tok_cf in _FUZZY_STOPWORDS
+            or tok_cf in catalogue_word_tokens
+        ):
+            continue
+        if tok_cf not in seen_unknown_cf:
+            seen_unknown_cf.add(tok_cf)
+            unknowns.append(tok)
+
+    return RewriteResult(
+        original_text=command_text,
+        corrected_text=corrected,
+        changes=tuple(validated_changes),
+        unknown_words=tuple(unknowns),
+        error=None,
+    )
 
 
 def _format_readonly_answer(
@@ -348,3 +1469,237 @@ def get_stock_view(
         )
         for item in items
     ]
+
+
+def _parse_utc_ts(raw_ts: str) -> datetime:
+    normalized = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
+    dt = datetime.fromisoformat(normalized)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _format_qty(qty: Decimal) -> str:
+    text = format(abs(qty).normalize(), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def _describe_transaction(
+    conn: sqlite3.Connection,
+    tx: Transaction,
+    *,
+    orig: Transaction | None = None,
+    item_cache: dict[int, Item] | None = None,
+) -> str:
+    cache = item_cache if item_cache is not None else {}
+
+    def _item_name_unit(item_id: int) -> tuple[str, str]:
+        if item_id not in cache:
+            cache[item_id] = get_item(conn, item_id)
+        item = cache[item_id]
+        return item.name, item.unit
+
+    if tx.type == "payment_received":
+        return "payment received"
+
+    if tx.type in ("credit_sale", "cash_sale", "stock_purchase"):
+        if not tx.lines:
+            return tx.type.replace("_", " ")
+        parts = []
+        for line in tx.lines:
+            name, unit = _item_name_unit(line.item_id)
+            parts.append(f"{_format_qty(line.quantity)} {unit} {name}")
+        return ", ".join(parts)
+
+    if tx.type == "reversal":
+        if orig is not None:
+            orig_desc = _describe_transaction(conn, orig, item_cache=cache)
+            return f"Reversal of #{orig.id} ({orig_desc})"
+        return "Reversal"
+
+    return tx.type
+
+
+def get_customer_ledger_entries(
+    conn: sqlite3.Connection, customer_id: int
+) -> list[CustomerLedgerEntryRow]:
+    """Return a customer's Udhaar Khata entries with running balance in ID ASC order.
+
+    Includes only ``credit_sale``, ``payment_received``, and reversals whose original
+    transaction is ``credit_sale`` or ``payment_received`` (excluding ``cash_sale``
+    and reversals of ``cash_sale``). Uses ``get_customer``, ``get_transaction``
+    (iterating monotonic IDs ``1..N`` until ``NotFoundError``), and ``get_item``.
+    Raises ``ValueError`` if a duplicate transaction ID is ever encountered.
+    """
+    get_customer(conn, customer_id)
+
+    ordered_txs: list[Transaction] = []
+    tx_by_id: dict[int, Transaction] = {}
+    tx_id = 1
+    while True:
+        try:
+            tx = get_transaction(conn, tx_id)
+        except NotFoundError:
+            break
+        if tx.id in tx_by_id:
+            raise ValueError(f"Duplicate transaction ID encountered: {tx.id}")
+        tx_by_id[tx.id] = tx
+        ordered_txs.append(tx)
+        tx_id += 1
+
+    item_cache: dict[int, Item] = {}
+    rows: list[CustomerLedgerEntryRow] = []
+    seen_ids: set[int] = set()
+    running_balance = 0
+
+    for tx in ordered_txs:
+        if tx.id in seen_ids:
+            raise ValueError(f"Duplicate transaction ID encountered: {tx.id}")
+        seen_ids.add(tx.id)
+
+        if tx.customer_id != customer_id:
+            continue
+
+        orig: Transaction | None = None
+        if tx.type == "reversal":
+            if tx.reverses_id is None:
+                continue
+            orig = tx_by_id.get(tx.reverses_id)
+            if orig is None:
+                orig = get_transaction(conn, tx.reverses_id)
+            effective_type = orig.type
+        else:
+            effective_type = tx.type
+
+        if effective_type == "credit_sale":
+            balance_effect = tx.total_amount
+        elif effective_type == "payment_received":
+            balance_effect = -tx.total_amount
+        else:
+            continue
+
+        running_balance += balance_effect
+        pkt_dt = _parse_utc_ts(tx.timestamp).astimezone(_PKT)
+        rows.append(
+            CustomerLedgerEntryRow(
+                transaction_id=tx.id,
+                date_str=pkt_dt.strftime("%Y-%m-%d"),
+                description=_describe_transaction(
+                    conn, tx, orig=orig, item_cache=item_cache
+                ),
+                amount=tx.total_amount,
+                running_balance=running_balance,
+                tx_type=tx.type,
+            )
+        )
+
+    return rows
+
+
+def get_todays_collection_view(
+    conn: sqlite3.Connection, target_date: date | str | None = None
+) -> TodaysCollectionView:
+    """Compute today's PKT cash collection and itemized cash entries.
+
+    Uses ``get_daily_summary``, ``list_transactions_between``, ``get_transaction``,
+    ``get_customer``, and ``get_item``.
+
+    Reversal netting inspects the original transaction's type and timestamp via
+    ``reverses_id``: a cash sale or payment from today reversed today is
+    subtracted from today's collection and sets ``has_reversal_today=True``; a
+    transaction from an earlier day reversed today does not reduce today's
+    collection.
+    """
+    summary = get_daily_summary(conn, target_date)
+    resolved_date = date.fromisoformat(summary.date)
+    start_utc = datetime.combine(resolved_date, time.min, tzinfo=_PKT).astimezone(
+        timezone.utc
+    )
+    end_utc = datetime.combine(
+        resolved_date + timedelta(days=1), time.min, tzinfo=_PKT
+    ).astimezone(timezone.utc)
+
+    txs = list_transactions_between(conn, start_utc, end_utc)
+    tx_by_id = {tx.id: tx for tx in txs}
+    item_cache: dict[int, Item] = {}
+    customer_cache: dict[int, str] = {}
+
+    def _customer_label(cust_id: int | None) -> str:
+        if cust_id is None:
+            return "walk-in"
+        if cust_id not in customer_cache:
+            customer_cache[cust_id] = get_customer(conn, cust_id).name
+        return customer_cache[cust_id]
+
+    cash_sales = 0
+    payments_received = 0
+    has_reversal_today = False
+    entries: list[CollectionEntryRow] = []
+
+    for tx in txs:
+        pkt_dt = _parse_utc_ts(tx.timestamp).astimezone(_PKT)
+        time_str = pkt_dt.strftime("%H:%M")
+
+        if tx.type == "cash_sale":
+            cash_sales += tx.total_amount
+            entries.append(
+                CollectionEntryRow(
+                    transaction_id=tx.id,
+                    time_str=time_str,
+                    customer_name=_customer_label(tx.customer_id),
+                    description=_describe_transaction(conn, tx, item_cache=item_cache),
+                    amount=tx.total_amount,
+                    tx_type=tx.type,
+                )
+            )
+        elif tx.type == "payment_received":
+            payments_received += tx.total_amount
+            entries.append(
+                CollectionEntryRow(
+                    transaction_id=tx.id,
+                    time_str=time_str,
+                    customer_name=_customer_label(tx.customer_id),
+                    description=_describe_transaction(conn, tx, item_cache=item_cache),
+                    amount=tx.total_amount,
+                    tx_type=tx.type,
+                )
+            )
+        elif tx.type == "reversal" and tx.reverses_id is not None:
+            orig = tx_by_id.get(tx.reverses_id)
+            if orig is None:
+                orig = get_transaction(conn, tx.reverses_id)
+            orig_dt = _parse_utc_ts(orig.timestamp)
+            if not (start_utc <= orig_dt < end_utc):
+                continue
+            if orig.type == "cash_sale":
+                cash_sales += tx.total_amount
+                has_reversal_today = True
+            elif orig.type == "payment_received":
+                payments_received += tx.total_amount
+                has_reversal_today = True
+            else:
+                continue
+
+            entries.append(
+                CollectionEntryRow(
+                    transaction_id=tx.id,
+                    time_str=time_str,
+                    customer_name=_customer_label(tx.customer_id),
+                    description=_describe_transaction(
+                        conn, tx, orig=orig, item_cache=item_cache
+                    ),
+                    amount=tx.total_amount,
+                    tx_type=tx.type,
+                )
+            )
+
+    return TodaysCollectionView(
+        date=resolved_date.isoformat(),
+        total_collection=cash_sales + payments_received,
+        cash_sales=cash_sales,
+        payments_received=payments_received,
+        has_reversal_today=has_reversal_today,
+        entries=tuple(entries),
+    )

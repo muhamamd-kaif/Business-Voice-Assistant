@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from contextlib import closing
+from decimal import Decimal
 from pathlib import Path
 
 import streamlit as st
@@ -16,19 +17,30 @@ from bva.mcp_server.tools import (
     SHARED_UNDO_STORE,
     UndoProposalStore,
 )
-from bva.services import ProposalStore
+from bva.nlp.parser import ParsedCommand
+from bva.services import ProposalStore, get_item
 from bva.ui.handlers import (
+    CorrectionResult,
+    FuzzySuggestion,
     ProcessUIResult,
-    build_followup_phrase,
+    RewriteResult,
+    apply_word_replacement,
+    build_resubmit_phrase,
     cancel_ui_proposal,
     cancel_ui_undo,
     confirm_ui_proposal,
     confirm_ui_undo,
     execute_undo,
+    find_fuzzy_suggestions,
     get_balances_view,
+    get_catalogue_names,
+    get_customer_ledger_entries,
     get_stock_view,
+    get_todays_collection_view,
     process_command,
     process_command_agent,
+    rewrite_command,
+    suggest_corrections,
     transcribe_audio,
 )
 
@@ -76,15 +88,420 @@ def _run_selected_parser(conn, text: str) -> ProcessUIResult:
     )
 
 
-def _on_resubmit_with_answer(original_text: str, db_path: Path) -> None:
-    """Callback run before widgets instantiate: combine phrase, clear answer, re-process."""
-    answer = st.session_state.get("bva_followup_answer", "")
-    combined = build_followup_phrase(original_text, answer)
-    st.session_state["bva_command_text"] = combined
-    st.session_state["bva_followup_answer"] = ""
+def _fetch_or_get_cached_rewrite(conn, original_text: str) -> RewriteResult:
+    """Call rewrite_command once per distinct original_text.strip() and cache in session state."""
+    key = original_text.strip()
+    cache: dict[str, RewriteResult] = st.session_state.setdefault(
+        "bva_rewrite_cache", {}
+    )
+    if key not in cache:
+        cache[key] = rewrite_command(conn, _get_llm_client(), original_text)
+    return cache[key]
+
+
+def _on_process_command(db_path: Path) -> None:
+    """Process callback: rewrite command via LLM (cached by original_text.strip()), update box, and parse."""
+    raw_text = st.session_state.get("bva_command_text", "")
+    st.session_state["bva_dismissed_suggestions"] = set()
     with closing(connect(db_path)) as cb_conn:
         init_db(cb_conn)
-        st.session_state["bva_last_result"] = _run_selected_parser(cb_conn, combined)
+        rewrite_res = _fetch_or_get_cached_rewrite(cb_conn, raw_text)
+        st.session_state["bva_last_rewrite"] = rewrite_res
+        effective_text = (
+            rewrite_res.corrected_text
+            if rewrite_res.error is None and rewrite_res.corrected_text
+            else raw_text
+        )
+        st.session_state["bva_command_text"] = effective_text
+        st.session_state["bva_last_result"] = _run_selected_parser(
+            cb_conn, effective_text
+        )
+
+
+def _on_restore_original_text(original_text: str, db_path: Path) -> None:
+    """Restore original_text into bva_command_text and re-parse without re-rewriting."""
+    st.session_state["bva_command_text"] = original_text
+    st.session_state["bva_last_rewrite"] = None
+    st.session_state["bva_dismissed_suggestions"] = set()
+    with closing(connect(db_path)) as cb_conn:
+        init_db(cb_conn)
+        st.session_state["bva_last_result"] = _run_selected_parser(
+            cb_conn, original_text
+        )
+
+
+def _reprocess_command(updated_text: str, db_path: Path) -> None:
+    """Update command text box state, clear dismissed suggestions, and re-run parser."""
+    st.session_state["bva_command_text"] = updated_text
+    st.session_state["bva_dismissed_suggestions"] = set()
+    with closing(connect(db_path)) as cb_conn:
+        init_db(cb_conn)
+        st.session_state["bva_last_result"] = _run_selected_parser(
+            cb_conn, updated_text
+        )
+
+
+def _on_resubmit_with_answer(answer_key: str, db_path: Path) -> None:
+    """Callback run before widgets instantiate: combine current command box text + answer, re-process."""
+    answer = st.session_state.get(answer_key, "")
+    st.session_state[answer_key] = ""
+    _on_quick_answer(answer, db_path)
+
+
+def _on_quick_answer(
+    answer: str, db_path: Path, item_name: str | None = None
+) -> None:
+    """Callback for quick-answer buttons: combine current command box text via build_resubmit_phrase and re-process."""
+    current_text = st.session_state.get("bva_command_text", "")
+    combined = build_resubmit_phrase(current_text, answer, item_name=item_name)
+    _reprocess_command(combined, db_path)
+
+
+def _on_apply_suggestion(target: str, replacement: str, db_path: Path) -> None:
+    """Callback for confirmed fuzzy suggestion: replace target word in command box and re-process."""
+    current_text = st.session_state.get("bva_command_text", "")
+    updated = apply_word_replacement(current_text, target, replacement)
+    _reprocess_command(updated, db_path)
+
+
+def _on_replace_customer(old_name: str, db_path: Path) -> None:
+    """Callback for manual unresolved-customer correction input."""
+    new_name = st.session_state.get("bva_customer_correction_input", "").strip()
+    st.session_state["bva_customer_correction_input"] = ""
+    if not new_name:
+        return
+    current_text = st.session_state.get("bva_command_text", "")
+    updated = apply_word_replacement(current_text, old_name, new_name)
+    _reprocess_command(updated, db_path)
+
+
+def _on_dismiss_suggestion(dismiss_key: str) -> None:
+    """Hide a dismissed fuzzy suggestion without modifying the command text."""
+    dismissed = set(st.session_state.get("bva_dismissed_suggestions", set()))
+    dismissed.add(dismiss_key)
+    st.session_state["bva_dismissed_suggestions"] = dismissed
+
+
+def _on_dismiss_llm_correction(
+    cmd_key: str, from_word: str, to_word: str
+) -> None:
+    """Dismiss an LLM spelling suggestion keyed by (from_word, to_word) for cmd_key only."""
+    dismissed_map: dict[str, set[tuple[str, str]]] = st.session_state.setdefault(
+        "bva_dismissed_llm_corrections", {}
+    )
+    dismissed_for_text = set(dismissed_map.get(cmd_key, set()))
+    dismissed_for_text.add((from_word.casefold(), to_word.casefold()))
+    dismissed_map[cmd_key] = dismissed_for_text
+
+
+def _render_llm_corrections(command_text: str, db_path: Path) -> None:
+    """Render cached LLM spelling suggestions (confirmed-only) or an unavailable caption."""
+    cmd_key = command_text.strip()
+    cache: dict[str, CorrectionResult] = st.session_state.get(
+        "bva_llm_corrections_cache", {}
+    )
+    result = cache.get(cmd_key)
+    if result is None:
+        return
+    if result.error:
+        st.caption("Spelling suggestions unavailable")
+        return
+
+    dismissed_map: dict[str, set[tuple[str, str]]] = st.session_state.get(
+        "bva_dismissed_llm_corrections", {}
+    )
+    dismissed = dismissed_map.get(cmd_key, set())
+
+    for idx, (from_word, to_word, reason) in enumerate(result.corrections):
+        pair_key = (from_word.casefold(), to_word.casefold())
+        if pair_key in dismissed:
+            continue
+        st.info(f"'{from_word}' ko '{to_word}' samjha?")
+        if reason:
+            st.caption(reason)
+        c_yes, c_no = st.columns(2)
+        c_yes.button(
+            "Haan, badlo",
+            type="primary",
+            key=f"bva_llm_corr_yes_{idx}_{pair_key[0]}_{pair_key[1]}",
+            on_click=_on_apply_suggestion,
+            args=(from_word, to_word, db_path),
+            use_container_width=True,
+        )
+        c_no.button(
+            "Nahi",
+            key=f"bva_llm_corr_no_{idx}_{pair_key[0]}_{pair_key[1]}",
+            on_click=_on_dismiss_llm_correction,
+            args=(cmd_key, from_word, to_word),
+            use_container_width=True,
+        )
+
+
+def _on_clear_last_result() -> None:
+    """Clear the active clarification/preview state without writing to the ledger."""
+    st.session_state["bva_last_result"] = None
+
+
+def _format_decimal(value: Decimal) -> str:
+    text = format(value.normalize(), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def _suggested_unit_answers(
+    conn, parsed: ParsedCommand
+) -> list[tuple[str, str, str, str]]:
+    """Build (catalogue_name, raw_name, catalogue_unit, suggestion_label) for unit-mismatch slots."""
+    suggestions: list[tuple[str, str, str, str]] = []
+    for slot in parsed.items:
+        match = slot.resolution.match if slot.resolution else None
+        if match is None:
+            continue
+        catalogue_item = get_item(conn, match.id)
+        if slot.unit and slot.unit.lower() != catalogue_item.unit.lower():
+            if slot.quantity is not None:
+                label = f"{_format_decimal(slot.quantity)} {catalogue_item.unit}"
+            else:
+                label = catalogue_item.unit
+            suggestions.append(
+                (catalogue_item.name, slot.raw_name, catalogue_item.unit, label)
+            )
+    return suggestions
+
+
+def _render_single_suggestion(
+    suggestion: FuzzySuggestion,
+    db_path: Path,
+    *,
+    key_prefix: str,
+    target_override: str | None = None,
+) -> None:
+    target = target_override or suggestion.token
+    dismiss_key = f"{suggestion.entity_kind}:{target.casefold()}"
+    kind_label = "Customer" if suggestion.entity_kind == "customer" else "Item"
+
+    if len(suggestion.candidates) == 1:
+        cand = suggestion.candidates[0]
+        st.info(f"**{kind_label}:** '{target}' ko '{cand}' samjha?")
+        c_yes, c_no = st.columns(2)
+        c_yes.button(
+            "Haan, badlo",
+            type="primary",
+            key=f"{key_prefix}_yes",
+            on_click=_on_apply_suggestion,
+            args=(target, cand, db_path),
+            use_container_width=True,
+        )
+        c_no.button(
+            "Nahi",
+            key=f"{key_prefix}_no",
+            on_click=_on_dismiss_suggestion,
+            args=(dismiss_key,),
+            use_container_width=True,
+        )
+    else:
+        st.info(f"**{kind_label} — Kaunsa?** ('{target}')")
+        cols = st.columns(len(suggestion.candidates) + 1)
+        for c_idx, cand in enumerate(suggestion.candidates):
+            cols[c_idx].button(
+                cand,
+                key=f"{key_prefix}_cand_{c_idx}",
+                on_click=_on_apply_suggestion,
+                args=(target, cand, db_path),
+                use_container_width=True,
+            )
+        cols[-1].button(
+            "Cancel",
+            key=f"{key_prefix}_cancel",
+            on_click=_on_dismiss_suggestion,
+            args=(dismiss_key,),
+            use_container_width=True,
+        )
+
+
+def _render_unresolved_customer(
+    conn, parsed: ParsedCommand, db_path: Path
+) -> set[str]:
+    """Render Requirement C controls when customer_name is unresolved; returns handled tokens."""
+    if not parsed.customer_name:
+        return set()
+    res = parsed.customer_resolution
+    if res is not None and res.match is not None:
+        return set()
+
+    unresolved_name = parsed.customer_name
+    st.warning(f"Customer '{unresolved_name}' record mein nahi mila")
+
+    dismissed: set[str] = set(st.session_state.get("bva_dismissed_suggestions", set()))
+    cust_suggestions = [
+        s
+        for s in find_fuzzy_suggestions(conn, unresolved_name)
+        if s.entity_kind == "customer"
+        and f"customer:{unresolved_name.casefold()}" not in dismissed
+    ]
+    for s_idx, suggestion in enumerate(cust_suggestions):
+        _render_single_suggestion(
+            suggestion,
+            db_path,
+            key_prefix=f"bva_unres_cust_{s_idx}",
+            target_override=unresolved_name,
+        )
+
+    c_inp, c_btn = st.columns([3, 1])
+    c_inp.text_input(
+        "Correct customer name",
+        key="bva_customer_correction_input",
+        placeholder="Type correct customer name",
+        label_visibility="collapsed",
+    )
+    c_btn.button(
+        "Badlo",
+        key="bva_customer_correction_btn",
+        on_click=_on_replace_customer,
+        args=(unresolved_name, db_path),
+        use_container_width=True,
+    )
+    return {t.casefold() for t in unresolved_name.split()}
+
+
+def _render_fuzzy_suggestions(
+    conn,
+    command_text: str,
+    db_path: Path,
+    *,
+    exclude_tokens: set[str] | None = None,
+) -> None:
+    """Render confirmed-only fuzzy suggestions; separate Customer and Item groups if both match."""
+    excluded = exclude_tokens or set()
+    dismissed: set[str] = set(st.session_state.get("bva_dismissed_suggestions", set()))
+    suggestions = [
+        s
+        for s in find_fuzzy_suggestions(conn, command_text)
+        if s.token.casefold() not in excluded
+        and f"{s.entity_kind}:{s.token.casefold()}" not in dismissed
+    ]
+    if not suggestions:
+        return
+
+    grouped: dict[str, list[FuzzySuggestion]] = {}
+    for s in suggestions:
+        grouped.setdefault(s.token.casefold(), []).append(s)
+
+    for tok_idx, group in enumerate(grouped.values()):
+        for kind_idx, suggestion in enumerate(group):
+            _render_single_suggestion(
+                suggestion,
+                db_path,
+                key_prefix=f"bva_fuzzy_{tok_idx}_{kind_idx}_{suggestion.entity_kind}",
+            )
+
+
+def _render_questions(conn, parsed: ParsedCommand, db_path: Path) -> None:
+    unit_mismatches = _suggested_unit_answers(conn, parsed)
+    current_text_cf = st.session_state.get("bva_command_text", "").casefold()
+
+    for idx, question in enumerate(parsed.questions):
+        st.warning(question)
+        q_lower = question.lower()
+        is_payment_q = "cash" in q_lower and "udhaar" in q_lower
+
+        if is_payment_q:
+            c_udhaar, c_cash, c_cancel = st.columns(3)
+            c_udhaar.button(
+                "Udhaar",
+                type="primary",
+                key=f"bva_qa_udhaar_{idx}",
+                on_click=_on_quick_answer,
+                args=("udhaar", db_path),
+                use_container_width=True,
+            )
+            c_cash.button(
+                "Cash",
+                key=f"bva_qa_cash_{idx}",
+                on_click=_on_quick_answer,
+                args=("cash", db_path),
+                use_container_width=True,
+            )
+            c_cancel.button(
+                "Cancel",
+                key=f"bva_qa_pay_cancel_{idx}",
+                on_click=_on_clear_last_result,
+                use_container_width=True,
+            )
+            continue
+
+        matched_unit: tuple[str, str, str, str] | None = None
+        for entry in unit_mismatches:
+            cat_name, raw_name, cat_unit, _ = entry
+            if (
+                cat_name.lower() in q_lower
+                or (raw_name and raw_name.lower() in q_lower)
+                or cat_unit.lower() in q_lower
+            ):
+                matched_unit = entry
+                break
+
+        if matched_unit is not None:
+            cat_name, raw_name, _, label = matched_unit
+            target_item = (
+                raw_name if raw_name and raw_name.lower() in current_text_cf else cat_name
+            )
+            c_unit, c_cancel = st.columns(2)
+            c_unit.button(
+                label,
+                type="primary",
+                key=f"bva_qa_unit_{idx}",
+                on_click=_on_quick_answer,
+                args=(label, db_path, target_item),
+                use_container_width=True,
+            )
+            c_cancel.button(
+                "Cancel",
+                key=f"bva_qa_unit_cancel_{idx}",
+                on_click=_on_clear_last_result,
+                use_container_width=True,
+            )
+            continue
+
+        ans_key = f"bva_followup_answer_{idx}"
+        st.text_input(
+            "Answer / clarification",
+            key=ans_key,
+            placeholder="e.g. cash, udhaar, or 2 litre",
+        )
+        st.button(
+            "Re-submit with answer",
+            key=f"bva_resubmit_btn_{idx}",
+            on_click=_on_resubmit_with_answer,
+            args=(ans_key, db_path),
+        )
+
+
+def _render_rewrite_summary(db_path: Path) -> None:
+    """Render visible changes made by rewrite_command, unknown words, and restore button."""
+    rewrite_res: RewriteResult | None = st.session_state.get("bva_last_rewrite")
+    if rewrite_res is None:
+        return
+    if rewrite_res.error:
+        st.caption("Spelling suggestions unavailable")
+        return
+
+    if rewrite_res.changes or rewrite_res.corrected_text != rewrite_res.original_text:
+        with st.container(border=True):
+            st.markdown("**Changes made:**")
+            for ch in rewrite_res.changes:
+                reason_part = f" — {ch.reason}" if ch.reason else ""
+                st.write(f"- `{ch.from_word}` → `{ch.to_word}`{reason_part}")
+            st.button(
+                "Asli text wapas lao",
+                key="bva_restore_original_btn",
+                on_click=_on_restore_original_text,
+                args=(rewrite_res.original_text, db_path),
+            )
+
+    for word in rewrite_res.unknown_words:
+        st.warning(f"'{word}' — catalogue mein nahi")
 
 
 def _render_process_result(
@@ -97,125 +514,134 @@ def _render_process_result(
     col3.metric("Fallback", "Yes" if res.used_fallback else "No")
     col4.metric("Amount", f"Rs {parsed.amount}" if parsed.amount is not None else "-")
 
-    if parsed.customer_name:
-        resolved_name = (
-            parsed.customer_resolution.match.name
-            if parsed.customer_resolution and parsed.customer_resolution.match
-            else parsed.customer_name
-        )
-        st.write(f"**Customer:** {resolved_name}")
-
-    if parsed.items:
-        st.write("**Items:**")
-        for slot in parsed.items:
-            matched = (
-                slot.resolution.match.name
-                if slot.resolution and slot.resolution.match
-                else slot.raw_name
-            )
-            qty = slot.quantity if slot.quantity is not None else "?"
-            unit = slot.unit or ""
-            st.write(f"- {matched}: {qty} {unit}".strip())
-
     if res.error:
         st.error(res.error)
 
     if res.answer:
         st.success(res.answer)
 
+    _render_rewrite_summary(db_path)
+    handled_tokens = _render_unresolved_customer(conn, parsed, db_path)
+    current_cmd = st.session_state.get("bva_command_text", parsed.raw_text)
+    _render_fuzzy_suggestions(
+        conn, current_cmd, db_path, exclude_tokens=handled_tokens
+    )
+
     if parsed.questions:
-        for question in parsed.questions:
-            st.warning(question)
-        st.text_input(
-            "Answer / clarification",
-            key="bva_followup_answer",
-            placeholder="e.g. cash, udhaar, or 2 litre",
-        )
-        st.button(
-            "Re-submit with answer",
-            key="bva_resubmit_btn",
-            on_click=_on_resubmit_with_answer,
-            args=(parsed.raw_text, db_path),
-        )
+        _render_questions(conn, parsed, db_path)
 
     if res.proposal is not None and res.proposal.status == "pending":
         prop = res.proposal
-        st.subheader("Proposal Preview — Sahi hai?")
-        if prop.customer_name:
-            st.write(f"**Customer:** {prop.customer_name}")
-        for line in prop.lines:
-            st.write(
-                f"- {line.item_name}: {line.quantity} {line.unit} "
-                f"× Rs {line.unit_price} = Rs {line.line_total}"
+        with st.container(border=True):
+            st.subheader("Invoice Preview — Sahi hai?")
+            customer_label = prop.customer_name or "Walk-in"
+            st.markdown(
+                f"**Customer:** {customer_label} &nbsp;|&nbsp; **Type:** `{prop.type}`"
             )
-        st.write(f"**Total:** Rs {prop.total_amount} ({prop.type})")
+            if prop.lines:
+                st.table(
+                    [
+                        {
+                            "Item": line.item_name,
+                            "Qty": _format_decimal(line.quantity),
+                            "Unit": line.unit,
+                            "Rate (Rs)": line.unit_price,
+                            "Line Total (Rs)": line.line_total,
+                        }
+                        for line in prop.lines
+                    ]
+                )
+            st.markdown(f"### **Total: Rs {prop.total_amount}**")
 
-        c_confirm, c_cancel = st.columns(2)
-        if c_confirm.button("Haan, confirm", type="primary", key="bva_confirm_btn"):
-            outcome = confirm_ui_proposal(conn, store, prop.proposal_id)
-            if outcome.ok and outcome.result is not None:
-                st.session_state["bva_action_message"] = (
-                    "success",
-                    f"Committed transaction #{outcome.result.transaction_result.transaction.id} "
-                    f"(Rs {outcome.result.transaction_result.transaction.total_amount}).",
-                )
-                st.session_state["bva_last_result"] = None
-            else:
-                st.session_state["bva_action_message"] = (
-                    "error",
-                    outcome.error or "Confirmation failed.",
-                )
-            st.rerun()
+            c_confirm, c_cancel = st.columns(2)
+            if c_confirm.button(
+                "Haan, confirm",
+                type="primary",
+                key="bva_confirm_btn",
+                use_container_width=True,
+            ):
+                outcome = confirm_ui_proposal(conn, store, prop.proposal_id)
+                if outcome.ok and outcome.result is not None:
+                    st.session_state["bva_action_message"] = (
+                        "success",
+                        f"Committed transaction #{outcome.result.transaction_result.transaction.id} "
+                        f"(Rs {outcome.result.transaction_result.transaction.total_amount}).",
+                    )
+                    st.session_state["bva_last_result"] = None
+                else:
+                    st.session_state["bva_action_message"] = (
+                        "error",
+                        outcome.error or "Confirmation failed.",
+                    )
+                st.rerun()
 
-        if c_cancel.button("Cancel", key="bva_cancel_btn"):
-            outcome = cancel_ui_proposal(store, prop.proposal_id)
-            if outcome.ok:
-                st.session_state["bva_action_message"] = (
-                    "info",
-                    "Proposal cancelled. Nothing written to ledger.",
-                )
-                st.session_state["bva_last_result"] = None
-            else:
-                st.session_state["bva_action_message"] = (
-                    "error",
-                    outcome.error or "Cancel failed.",
-                )
-            st.rerun()
+            if c_cancel.button(
+                "Cancel",
+                key="bva_cancel_btn",
+                use_container_width=True,
+            ):
+                outcome = cancel_ui_proposal(store, prop.proposal_id)
+                if outcome.ok:
+                    st.session_state["bva_action_message"] = (
+                        "info",
+                        "Proposal cancelled. Nothing written to ledger.",
+                    )
+                    st.session_state["bva_last_result"] = None
+                else:
+                    st.session_state["bva_action_message"] = (
+                        "error",
+                        outcome.error or "Cancel failed.",
+                    )
+                st.rerun()
 
     if res.undo_proposal is not None and res.undo_proposal.status == "pending":
         undo_prop = res.undo_proposal
-        st.subheader("Undo Preview — Sahi hai?")
-        st.write("Reverse the last non-reversed transaction via an append-only reversal.")
-        u_confirm, u_cancel = st.columns(2)
-        if u_confirm.button("Haan, confirm undo", type="primary", key="bva_agent_undo_confirm_btn"):
-            outcome = confirm_ui_undo(conn, _get_undo_store(), undo_prop.proposal_id)
-            if outcome.ok and outcome.result is not None:
-                st.session_state["bva_action_message"] = (
-                    "success",
-                    f"Reversed via transaction #{outcome.result.transaction.id}.",
+        with st.container(border=True):
+            st.subheader("Undo Preview — Sahi hai?")
+            st.write(
+                "Reverse the last non-reversed transaction via an append-only reversal."
+            )
+            u_confirm, u_cancel = st.columns(2)
+            if u_confirm.button(
+                "Haan, confirm undo",
+                type="primary",
+                key="bva_agent_undo_confirm_btn",
+                use_container_width=True,
+            ):
+                outcome = confirm_ui_undo(
+                    conn, _get_undo_store(), undo_prop.proposal_id
                 )
-                st.session_state["bva_last_result"] = None
-            else:
-                st.session_state["bva_action_message"] = (
-                    "error",
-                    outcome.error or "Undo failed.",
-                )
-            st.rerun()
+                if outcome.ok and outcome.result is not None:
+                    st.session_state["bva_action_message"] = (
+                        "success",
+                        f"Reversed via transaction #{outcome.result.transaction.id}.",
+                    )
+                    st.session_state["bva_last_result"] = None
+                else:
+                    st.session_state["bva_action_message"] = (
+                        "error",
+                        outcome.error or "Undo failed.",
+                    )
+                st.rerun()
 
-        if u_cancel.button("Cancel", key="bva_agent_undo_cancel_btn"):
-            outcome = cancel_ui_undo(_get_undo_store(), undo_prop.proposal_id)
-            if outcome.ok:
-                st.session_state["bva_action_message"] = (
-                    "info",
-                    "Undo cancelled. Ledger unchanged.",
-                )
-                st.session_state["bva_last_result"] = None
-            else:
-                st.session_state["bva_action_message"] = (
-                    "error",
-                    outcome.error or "Cancel failed.",
-                )
-            st.rerun()
+            if u_cancel.button(
+                "Cancel",
+                key="bva_agent_undo_cancel_btn",
+                use_container_width=True,
+            ):
+                outcome = cancel_ui_undo(_get_undo_store(), undo_prop.proposal_id)
+                if outcome.ok:
+                    st.session_state["bva_action_message"] = (
+                        "info",
+                        "Undo cancelled. Ledger unchanged.",
+                    )
+                    st.session_state["bva_last_result"] = None
+                else:
+                    st.session_state["bva_action_message"] = (
+                        "error",
+                        outcome.error or "Cancel failed.",
+                    )
+                st.rerun()
 
 
 def render_app(db_path: Path | None = None) -> None:
@@ -246,22 +672,36 @@ def render_app(db_path: Path | None = None) -> None:
             level, text = action_msg
             getattr(st, level)(text)
 
-        tab_cmd, tab_bal, tab_stock, tab_undo = st.tabs(
-            ["Command", "Balances", "Stock", "Undo"]
+        tab_cmd, tab_bal, tab_stock, tab_undo, tab_coll = st.tabs(
+            ["Voice Command", "Udhaar Khata", "Stock", "Undo", "Today's Collection"]
         )
 
         with tab_cmd:
-            audio_file = st.audio_input("Record voice command", key="bva_audio_input")
-            if st.button("Transcribe", key="bva_transcribe_btn"):
-                if audio_file is None:
+            audio_file = st.audio_input(
+                "Record voice command (press to start, press again to stop)",
+                key="bva_audio_input",
+            )
+            if audio_file is not None:
+                st.session_state["bva_recorded_audio"] = audio_file.getvalue()
+                st.session_state["bva_recorded_audio_name"] = (
+                    getattr(audio_file, "name", "recording.wav") or "recording.wav"
+                )
+
+            if st.session_state.get("bva_recorded_audio"):
+                st.audio(st.session_state["bva_recorded_audio"])
+
+            if st.button("Transcribe", key="bva_transcribe_btn", use_container_width=True):
+                audio_bytes = st.session_state.get("bva_recorded_audio")
+                if not audio_bytes:
                     st.warning("Please record audio first.")
                 else:
                     result = transcribe_audio(
                         conn,
-                        audio_file.getvalue(),
+                        audio_bytes,
                         _get_transcriber(),
-                        filename=getattr(audio_file, "name", "recording.wav")
-                        or "recording.wav",
+                        filename=st.session_state.get(
+                            "bva_recorded_audio_name", "recording.wav"
+                        ),
                     )
                     if result.ok:
                         st.session_state["bva_command_text"] = result.transcript
@@ -272,15 +712,19 @@ def render_app(db_path: Path | None = None) -> None:
                     else:
                         st.error(result.error or "Transcription failed.")
 
-            cmd_text = st.text_input(
+            st.text_input(
                 "Shopkeeper command (Roman-Urdu / Urdu / English)",
                 key="bva_command_text",
                 placeholder="e.g. do kilo chawal Ali ke khate mein likh do",
             )
-            if st.button("Process", type="primary", key="bva_process_btn"):
-                st.session_state["bva_last_result"] = _run_selected_parser(
-                    conn, cmd_text
-                )
+            st.button(
+                "Process",
+                type="primary",
+                key="bva_process_btn",
+                on_click=_on_process_command,
+                args=(resolved_db,),
+                use_container_width=True,
+            )
 
             last_result = st.session_state.get("bva_last_result")
             if last_result is not None:
@@ -301,6 +745,23 @@ def render_app(db_path: Path | None = None) -> None:
                         for r in rows
                     ]
                 )
+                for r in rows:
+                    with st.expander(f"{r.name} — Ledger (Balance: Rs {r.balance})"):
+                        entries = get_customer_ledger_entries(conn, r.customer_id)
+                        if entries:
+                            st.table(
+                                [
+                                    {
+                                        "Date": e.date_str,
+                                        "Description": e.description,
+                                        "Amount (Rs)": e.amount,
+                                        "Running Balance (Rs)": e.running_balance,
+                                    }
+                                    for e in entries
+                                ]
+                            )
+                        else:
+                            st.info("No ledger entries for this customer yet.")
             else:
                 st.info("No customers found.")
 
@@ -332,7 +793,9 @@ def render_app(db_path: Path | None = None) -> None:
             if st.session_state.get("bva_undo_pending_confirm"):
                 st.warning("Are you sure you want to undo the last transaction?")
                 u_confirm, u_cancel = st.columns(2)
-                if u_confirm.button("Confirm Undo", type="primary", key="bva_undo_confirm_btn"):
+                if u_confirm.button(
+                    "Confirm Undo", type="primary", key="bva_undo_confirm_btn"
+                ):
                     undo_res = execute_undo(conn)
                     st.session_state["bva_undo_pending_confirm"] = False
                     if undo_res.ok and undo_res.result is not None:
@@ -350,3 +813,34 @@ def render_app(db_path: Path | None = None) -> None:
                 if u_cancel.button("Cancel Undo", key="bva_undo_cancel_btn"):
                     st.session_state["bva_undo_pending_confirm"] = False
                     st.rerun()
+
+        with tab_coll:
+            collection = get_todays_collection_view(conn)
+            c_total, c_cash, c_pay = st.columns(3)
+            c_total.metric(
+                f"Today's Collection ({collection.date} PKT)",
+                f"Rs {collection.total_collection}",
+            )
+            c_cash.metric("Cash Sales", f"Rs {collection.cash_sales}")
+            c_pay.metric("Payments Received", f"Rs {collection.payments_received}")
+
+            if collection.has_reversal_today:
+                st.info(
+                    "Note: One or more of today's cash entries were reversed via undo; "
+                    "the total above reflects the reversal."
+                )
+
+            if collection.entries:
+                st.table(
+                    [
+                        {
+                            "Time (PKT)": e.time_str,
+                            "Customer": e.customer_name,
+                            "Items / Description": e.description,
+                            "Amount (Rs)": e.amount,
+                        }
+                        for e in collection.entries
+                    ]
+                )
+            else:
+                st.info("No cash entries recorded today.")

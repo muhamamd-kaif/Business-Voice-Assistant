@@ -41,7 +41,11 @@ from bva.services.proposals import (
     create_proposal,
     get_proposal,
 )
-from bva.services.reports import get_customer_statement_csv, get_daily_summary
+from bva.services.reports import (
+    get_customer_statement_csv,
+    get_daily_summary,
+    list_transactions_between,
+)
 from bva.services.types import (
     ConfirmProposalResult,
     Customer,
@@ -95,6 +99,7 @@ __all__ = [
     "get_transaction",
     "list_customers",
     "list_items",
+    "list_transactions_between",
     "record_cash_sale",
     "record_credit_sale",
     "record_payment",
