@@ -19,7 +19,7 @@ from bva.mcp_server.tools import (
     UndoProposalStore,
 )
 from bva.nlp.parser import ParsedCommand
-from bva.services import ProposalStore, get_item
+from bva.services import ProposalStore, get_item, list_items
 from bva.ui.handlers import (
     CorrectionResult,
     CustomerDisambiguation,
@@ -140,6 +140,28 @@ def _reset_flow_substates() -> None:
     """Clear transient one-question-at-a-time UI form states."""
     st.session_state["bva_new_customer_form_name"] = None
     st.session_state["bva_sahi_naam_open"] = False
+
+
+def _on_stock_upd_search_change() -> None:
+    """Clear Update Stock radio selection when its search text changes."""
+    st.session_state["bva_stock_upd_pick"] = None
+
+
+def _on_stock_del_search_change() -> None:
+    """Clear Delete/Archive radio selection when its search text changes."""
+    st.session_state["bva_stock_del_pick"] = None
+
+
+def _sync_stock_search_pick(
+    search_key: str, last_search_key: str, pick_key: str
+) -> str:
+    """Ensure radio pick is reset to None whenever the search query changes."""
+    raw_query = str(st.session_state.get(search_key, ""))
+    norm_query = raw_query.strip().casefold()
+    if st.session_state.get(last_search_key) != norm_query:
+        st.session_state[last_search_key] = norm_query
+        st.session_state[pick_key] = None
+    return raw_query.strip()
 
 
 def _on_process_command(db_path: Path) -> None:
@@ -969,11 +991,24 @@ def render_app(db_path: Path | None = None) -> None:
         }
         div[data-testid="stLayoutWrapper"] > div[data-testid="stVerticalBlock"],
         [data-testid="stVerticalBlockBorderWrapper"] {
+            position: relative;
+            z-index: 1;
             background-color: #FFFFFF !important;
             border: 1px solid rgba(226, 232, 240, 0.7) !important;
             border-radius: 12px !important;
             padding: 1.15rem 1.35rem !important;
             box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08) !important;
+        }
+        div[data-baseweb="popover"],
+        div[data-baseweb="popover"] > div,
+        ul[data-baseweb="menu"],
+        div[role="listbox"] {
+            z-index: 1000050 !important;
+            background-color: #FFFFFF !important;
+        }
+        div[data-baseweb="popover"] {
+            box-shadow: 0 10px 25px rgba(15, 23, 42, 0.14) !important;
+            border-radius: 10px !important;
         }
         div[data-testid="stLayoutWrapper"] > div[data-testid="stVerticalBlock"]:has(.st-key-bva_mic_recorder, [data-testid="stCustomComponentV1"]) {
             background-color: #F5F7FF !important;
@@ -1040,7 +1075,9 @@ def render_app(db_path: Path | None = None) -> None:
         }
         .st-key-bva_command_text input:focus,
         .st-key-bva_bal_search input:focus,
-        .st-key-bva_stock_search input:focus {
+        .st-key-bva_stock_search input:focus,
+        .st-key-bva_stock_upd_search input:focus,
+        .st-key-bva_stock_del_search input:focus {
             border-color: #5271FF !important;
             box-shadow: 0 0 0 2px rgba(82, 113, 255, 0.22) !important;
         }
@@ -1260,71 +1297,149 @@ def render_app(db_path: Path | None = None) -> None:
                         else:
                             st.error(add_res.error or "Could not add item.")
 
-            all_stock_items = get_stock_view(conn)
-            if all_stock_items:
-                item_labels = {
-                    it.item_id: f"#{it.item_id} {it.name} ({it.stock} {it.unit}, Rs {it.price})"
-                    for it in all_stock_items
-                }
-                item_ids = list(item_labels.keys())
-
+            if list_items(conn):
                 with st.container(border=True):
                     st.subheader("Update Stock Quantity")
-                    upd_id = st.selectbox(
-                        "Select item to update",
-                        options=item_ids,
-                        format_func=lambda iid: item_labels[iid],
-                        key="bva_stock_update_item",
+                    st.text_input(
+                        "Item naam likhein",
+                        key="bva_stock_upd_search",
+                        on_change=_on_stock_upd_search_change,
+                        placeholder="e.g. chawal, doodh, brush",
                     )
-                    current_item = next(
-                        it for it in all_stock_items if it.item_id == upd_id
+                    upd_query = _sync_stock_search_pick(
+                        "bva_stock_upd_search",
+                        "bva_stock_upd_last_search",
+                        "bva_stock_upd_pick",
                     )
-                    upd_qty = st.number_input(
-                        f"New stock quantity ({current_item.unit})",
-                        min_value=0.0,
-                        step=1.0,
-                        value=float(current_item.stock),
-                        key="bva_stock_update_qty",
-                    )
-                    if st.button(
-                        "Update Stock",
-                        key="bva_stock_update_btn",
-                        use_container_width=True,
-                    ):
-                        upd_res = update_stock_quantity_ui(
-                            conn, item_id=upd_id, new_stock=str(upd_qty)
-                        )
-                        if upd_res.ok:
-                            st.session_state["bva_action_message"] = (
-                                "success",
-                                upd_res.message,
-                            )
-                            st.rerun()
+                    if not upd_query:
+                        st.caption("Item search karne ke liye upar naam likhein.")
+                    else:
+                        upd_matches = list_items(conn, upd_query)[:8]
+                        if not upd_matches:
+                            st.info("Koi matching item nahi mila.")
                         else:
-                            st.error(upd_res.error or "Could not update stock.")
+                            upd_by_id = {it.id: it for it in upd_matches}
+                            upd_labels = {
+                                it.id: (
+                                    f"{it.name} — {_format_decimal(it.stock)} {it.unit}, "
+                                    f"Rs {it.price}"
+                                )
+                                for it in upd_matches
+                            }
+                            upd_id = st.radio(
+                                "Matching items",
+                                options=list(upd_by_id.keys()),
+                                index=None,
+                                format_func=lambda iid: upd_labels[iid],
+                                key="bva_stock_upd_pick",
+                            )
+                            if upd_id in upd_by_id:
+                                current_item = upd_by_id[upd_id]
+                                if (
+                                    st.session_state.get("bva_stock_upd_qty_item_id")
+                                    != current_item.id
+                                    or "bva_stock_update_qty" not in st.session_state
+                                ):
+                                    st.session_state["bva_stock_upd_qty_item_id"] = (
+                                        current_item.id
+                                    )
+                                    st.session_state["bva_stock_update_qty"] = float(
+                                        current_item.stock
+                                    )
+                                st.markdown(
+                                    f"**{current_item.name}** — Current stock: "
+                                    f"`{_format_decimal(current_item.stock)} {current_item.unit}` "
+                                    f"| Price: **Rs {current_item.price}**"
+                                )
+                                upd_qty = st.number_input(
+                                    f"New stock quantity ({current_item.unit})",
+                                    min_value=0.0,
+                                    step=1.0,
+                                    key="bva_stock_update_qty",
+                                )
+                                if st.button(
+                                    "Update Stock",
+                                    key="bva_stock_update_btn",
+                                    use_container_width=True,
+                                ):
+                                    upd_res = update_stock_quantity_ui(
+                                        conn,
+                                        item_id=current_item.id,
+                                        new_stock=str(upd_qty),
+                                    )
+                                    if upd_res.ok:
+                                        st.session_state["bva_action_message"] = (
+                                            "success",
+                                            upd_res.message,
+                                        )
+                                        st.rerun()
+                                    else:
+                                        st.error(
+                                            upd_res.error or "Could not update stock."
+                                        )
 
                 with st.container(border=True):
                     st.subheader("Delete / Archive Stock Item")
-                    del_id = st.selectbox(
-                        "Select item to remove",
-                        options=item_ids,
-                        format_func=lambda iid: item_labels[iid],
-                        key="bva_stock_delete_item",
+                    st.text_input(
+                        "Item naam likhein",
+                        key="bva_stock_del_search",
+                        on_change=_on_stock_del_search_change,
+                        placeholder="e.g. chawal, doodh, brush",
                     )
-                    if st.button(
-                        "Delete / Archive Item",
-                        key="bva_stock_delete_btn",
-                        use_container_width=True,
-                    ):
-                        del_res = delete_stock_item_ui(conn, item_id=del_id)
-                        if del_res.ok:
-                            st.session_state["bva_action_message"] = (
-                                "info" if del_res.action == "archived" else "success",
-                                del_res.message,
-                            )
-                            st.rerun()
+                    del_query = _sync_stock_search_pick(
+                        "bva_stock_del_search",
+                        "bva_stock_del_last_search",
+                        "bva_stock_del_pick",
+                    )
+                    if not del_query:
+                        st.caption("Item search karne ke liye upar naam likhein.")
+                    else:
+                        del_matches = list_items(conn, del_query)[:8]
+                        if not del_matches:
+                            st.info("Koi matching item nahi mila.")
                         else:
-                            st.error(del_res.error or "Could not remove item.")
+                            del_by_id = {it.id: it for it in del_matches}
+                            del_labels = {
+                                it.id: (
+                                    f"{it.name} — {_format_decimal(it.stock)} {it.unit}, "
+                                    f"Rs {it.price}"
+                                )
+                                for it in del_matches
+                            }
+                            del_id = st.radio(
+                                "Matching items",
+                                options=list(del_by_id.keys()),
+                                index=None,
+                                format_func=lambda iid: del_labels[iid],
+                                key="bva_stock_del_pick",
+                            )
+                            if del_id in del_by_id:
+                                del_item = del_by_id[del_id]
+                                st.markdown(
+                                    f"**{del_item.name}** — Current stock: "
+                                    f"`{_format_decimal(del_item.stock)} {del_item.unit}` "
+                                    f"| Price: **Rs {del_item.price}**"
+                                )
+                                if st.button(
+                                    "Delete / Archive Item",
+                                    key="bva_stock_delete_btn",
+                                    use_container_width=True,
+                                ):
+                                    del_res = delete_stock_item_ui(
+                                        conn, item_id=del_item.id
+                                    )
+                                    if del_res.ok:
+                                        st.session_state["bva_action_message"] = (
+                                            "info"
+                                            if del_res.action == "archived"
+                                            else "success",
+                                            del_res.message,
+                                        )
+                                        st.rerun()
+                                    else:
+                                        st.error(
+                                            del_res.error or "Could not remove item."
+                                        )
 
         with tab_undo:
             with st.container(border=True):
