@@ -1,0 +1,19 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PORT=8501
+
+WORKDIR /app
+
+COPY pyproject.toml ./
+RUN python -c "import subprocess, tomllib; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; subprocess.check_call(['pip', 'install', '--no-cache-dir', *deps])"
+
+COPY src/ ./src/
+COPY prompts/ ./prompts/
+COPY .streamlit/ ./.streamlit/
+COPY scripts/run_ui.py ./scripts/run_ui.py
+
+EXPOSE 8501
+
+CMD ["sh", "-c", "exec streamlit run scripts/run_ui.py --server.port ${PORT:-8501} --server.address 0.0.0.0 --server.headless true"]

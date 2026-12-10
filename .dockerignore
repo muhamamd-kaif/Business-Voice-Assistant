@@ -12,6 +12,6 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 tests/
-.streamlit/
 scripts/*
 !scripts/docker-entrypoint.sh
+!scripts/run_ui.py
