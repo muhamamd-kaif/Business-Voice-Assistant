@@ -50,6 +50,12 @@ from bva.ui.handlers import (
     transcribe_audio,
     update_stock_quantity_ui,
 )
+from bva.ui.remote import (
+    RemoteAPIClient,
+    RemoteAPIError,
+    build_mirror_conn,
+    get_remote_client_from_env,
+)
 
 
 def _get_store() -> ProposalStore:
@@ -89,6 +95,18 @@ def _get_transcriber() -> Transcriber | None:
     return st.session_state["bva_transcriber"]
 
 
+def _open_ui_conn(db_path: Path):
+    """Open either a remote snapshot mirror (:memory:) or the local SQLite DB."""
+    remote_client = get_remote_client_from_env()
+    if remote_client is not None:
+        snapshot = remote_client.get_snapshot()
+        return build_mirror_conn(snapshot)
+    conn = connect(db_path)
+    init_db(conn)
+    ensure_default_items_seeded(conn)
+    return conn
+
+
 def _run_selected_parser(
     conn,
     text: str,
@@ -99,6 +117,7 @@ def _run_selected_parser(
     new_customer_phone: str | None = None,
 ) -> ProcessUIResult:
     mode = st.session_state.get("bva_parser_mode", "Agent (LLM)")
+    remote_client = get_remote_client_from_env()
     if mode == "Rules only":
         return process_command(
             conn,
@@ -110,6 +129,7 @@ def _run_selected_parser(
             selected_customer_id=selected_customer_id,
             create_new_customer_name=create_new_customer_name,
             new_customer_phone=new_customer_phone,
+            remote_client=remote_client,
         )
     return process_command_agent(
         conn,
@@ -122,6 +142,7 @@ def _run_selected_parser(
         selected_customer_id=selected_customer_id,
         create_new_customer_name=create_new_customer_name,
         new_customer_phone=new_customer_phone,
+        remote_client=remote_client,
     )
 
 
@@ -169,19 +190,21 @@ def _on_process_command(db_path: Path) -> None:
     raw_text = st.session_state.get("bva_command_text", "")
     st.session_state["bva_dismissed_suggestions"] = set()
     _reset_flow_substates()
-    with closing(connect(db_path)) as cb_conn:
-        init_db(cb_conn)
-        rewrite_res = _fetch_or_get_cached_rewrite(cb_conn, raw_text)
-        st.session_state["bva_last_rewrite"] = rewrite_res
-        effective_text = (
-            rewrite_res.corrected_text
-            if rewrite_res.error is None and rewrite_res.corrected_text
-            else raw_text
-        )
-        st.session_state["bva_command_text"] = effective_text
-        st.session_state["bva_last_result"] = _run_selected_parser(
-            cb_conn, effective_text
-        )
+    try:
+        with closing(_open_ui_conn(db_path)) as cb_conn:
+            rewrite_res = _fetch_or_get_cached_rewrite(cb_conn, raw_text)
+            st.session_state["bva_last_rewrite"] = rewrite_res
+            effective_text = (
+                rewrite_res.corrected_text
+                if rewrite_res.error is None and rewrite_res.corrected_text
+                else raw_text
+            )
+            st.session_state["bva_command_text"] = effective_text
+            st.session_state["bva_last_result"] = _run_selected_parser(
+                cb_conn, effective_text
+            )
+    except RemoteAPIError as exc:
+        st.session_state["bva_action_message"] = ("error", str(exc))
 
 
 def _on_restore_original_text(original_text: str, db_path: Path) -> None:
@@ -190,11 +213,13 @@ def _on_restore_original_text(original_text: str, db_path: Path) -> None:
     st.session_state["bva_last_rewrite"] = None
     st.session_state["bva_dismissed_suggestions"] = set()
     _reset_flow_substates()
-    with closing(connect(db_path)) as cb_conn:
-        init_db(cb_conn)
-        st.session_state["bva_last_result"] = _run_selected_parser(
-            cb_conn, original_text
-        )
+    try:
+        with closing(_open_ui_conn(db_path)) as cb_conn:
+            st.session_state["bva_last_result"] = _run_selected_parser(
+                cb_conn, original_text
+            )
+    except RemoteAPIError as exc:
+        st.session_state["bva_action_message"] = ("error", str(exc))
 
 
 def _reprocess_command(updated_text: str, db_path: Path) -> None:
@@ -202,11 +227,13 @@ def _reprocess_command(updated_text: str, db_path: Path) -> None:
     st.session_state["bva_command_text"] = updated_text
     st.session_state["bva_dismissed_suggestions"] = set()
     _reset_flow_substates()
-    with closing(connect(db_path)) as cb_conn:
-        init_db(cb_conn)
-        st.session_state["bva_last_result"] = _run_selected_parser(
-            cb_conn, updated_text
-        )
+    try:
+        with closing(_open_ui_conn(db_path)) as cb_conn:
+            st.session_state["bva_last_result"] = _run_selected_parser(
+                cb_conn, updated_text
+            )
+    except RemoteAPIError as exc:
+        st.session_state["bva_action_message"] = ("error", str(exc))
 
 
 def _on_quick_answer(
@@ -404,14 +431,16 @@ def _on_save_new_customer_form(db_path: Path) -> None:
     st.session_state["bva_new_cust_form_error"] = None
     _reset_flow_substates()
     current_text = st.session_state.get("bva_command_text", "")
-    with closing(connect(db_path)) as cb_conn:
-        init_db(cb_conn)
-        st.session_state["bva_last_result"] = _run_selected_parser(
-            cb_conn,
-            current_text,
-            create_new_customer_name=naam,
-            new_customer_phone=phone or None,
-        )
+    try:
+        with closing(_open_ui_conn(db_path)) as cb_conn:
+            st.session_state["bva_last_result"] = _run_selected_parser(
+                cb_conn,
+                current_text,
+                create_new_customer_name=naam,
+                new_customer_phone=phone or None,
+            )
+    except RemoteAPIError as exc:
+        st.session_state["bva_action_message"] = ("error", str(exc))
 
 
 def _render_new_customer_form(default_name: str, db_path: Path) -> None:
@@ -485,13 +514,15 @@ def _on_select_existing_customer(customer_id: int, db_path: Path) -> None:
     """Resolve duplicate-name disambiguation by selecting an existing customer."""
     _reset_flow_substates()
     current_text = st.session_state.get("bva_command_text", "")
-    with closing(connect(db_path)) as cb_conn:
-        init_db(cb_conn)
-        st.session_state["bva_last_result"] = _run_selected_parser(
-            cb_conn,
-            current_text,
-            selected_customer_id=customer_id,
-        )
+    try:
+        with closing(_open_ui_conn(db_path)) as cb_conn:
+            st.session_state["bva_last_result"] = _run_selected_parser(
+                cb_conn,
+                current_text,
+                selected_customer_id=customer_id,
+            )
+    except RemoteAPIError as exc:
+        st.session_state["bva_action_message"] = ("error", str(exc))
 
 
 def _render_customer_disambiguation(
@@ -638,7 +669,10 @@ def _render_process_result(
                 use_container_width=True,
             ):
                 outcome = confirm_ui_undo(
-                    conn, _get_undo_store(), undo_prop.proposal_id
+                    conn,
+                    _get_undo_store(),
+                    undo_prop.proposal_id,
+                    remote_client=get_remote_client_from_env(),
                 )
                 if outcome.ok and outcome.result is not None:
                     st.session_state["bva_action_message"] = (
@@ -658,7 +692,11 @@ def _render_process_result(
                 key="bva_agent_undo_cancel_btn",
                 use_container_width=True,
             ):
-                outcome = cancel_ui_undo(_get_undo_store(), undo_prop.proposal_id)
+                outcome = cancel_ui_undo(
+                    _get_undo_store(),
+                    undo_prop.proposal_id,
+                    remote_client=get_remote_client_from_env(),
+                )
                 if outcome.ok:
                     st.session_state["bva_action_message"] = (
                         "info",
@@ -854,7 +892,12 @@ def _render_process_result(
             key="bva_confirm_btn",
             use_container_width=True,
         ):
-            outcome = confirm_ui_proposal(conn, store, prop.proposal_id)
+            outcome = confirm_ui_proposal(
+                conn,
+                store,
+                prop.proposal_id,
+                remote_client=get_remote_client_from_env(),
+            )
             if outcome.ok and outcome.result is not None:
                 st.session_state["bva_action_message"] = (
                     "success",
@@ -875,7 +918,11 @@ def _render_process_result(
             key="bva_cancel_btn",
             use_container_width=True,
         ):
-            outcome = cancel_ui_proposal(store, prop.proposal_id)
+            outcome = cancel_ui_proposal(
+                store,
+                prop.proposal_id,
+                remote_client=get_remote_client_from_env(),
+            )
             if outcome.ok:
                 st.session_state["bva_action_message"] = (
                     "info",
@@ -1113,10 +1160,15 @@ def render_app(db_path: Path | None = None) -> None:
 
     resolved_db = db_path or Path(os.environ.get("BVA_DB_PATH", "bva.db"))
     store = _get_store()
+    remote_client = get_remote_client_from_env()
 
-    with closing(connect(resolved_db)) as conn:
-        init_db(conn)
-        ensure_default_items_seeded(conn)
+    try:
+        conn_ctx = closing(_open_ui_conn(resolved_db))
+    except RemoteAPIError as exc:
+        st.error(f"Backend unavailable: {exc}")
+        return
+
+    with conn_ctx as conn:
 
         action_msg = st.session_state.pop("bva_action_message", None)
         if action_msg is not None:
@@ -1157,16 +1209,18 @@ def render_app(db_path: Path | None = None) -> None:
 
                 if st.button("Transcribe", key="bva_transcribe_btn", use_container_width=True):
                     audio_bytes = st.session_state.get("bva_recorded_audio")
+                    audio_name = st.session_state.get("bva_recorded_audio_name")
                     if not audio_bytes:
                         st.warning("Please record audio first.")
+                    elif not audio_name:
+                        st.warning("Recorded audio filename missing; please record again.")
                     else:
                         result = transcribe_audio(
                             conn,
                             audio_bytes,
                             _get_transcriber(),
-                            filename=st.session_state.get(
-                                "bva_recorded_audio_name", "recording.wav"
-                            ),
+                            filename=audio_name,
+                            remote_client=remote_client,
                         )
                         if result.ok:
                             st.session_state["bva_command_text"] = result.transcript
@@ -1287,6 +1341,7 @@ def render_app(db_path: Path | None = None) -> None:
                             unit=new_unit,
                             price=int(new_price),
                             stock=str(new_qty),
+                            remote_client=remote_client,
                         )
                         if add_res.ok:
                             st.session_state["bva_action_message"] = (
@@ -1366,6 +1421,7 @@ def render_app(db_path: Path | None = None) -> None:
                                         conn,
                                         item_id=current_item.id,
                                         new_stock=str(upd_qty),
+                                        remote_client=remote_client,
                                     )
                                     if upd_res.ok:
                                         st.session_state["bva_action_message"] = (
@@ -1426,7 +1482,9 @@ def render_app(db_path: Path | None = None) -> None:
                                     use_container_width=True,
                                 ):
                                     del_res = delete_stock_item_ui(
-                                        conn, item_id=del_item.id
+                                        conn,
+                                        item_id=del_item.id,
+                                        remote_client=remote_client,
                                     )
                                     if del_res.ok:
                                         st.session_state["bva_action_message"] = (
@@ -1453,7 +1511,7 @@ def render_app(db_path: Path | None = None) -> None:
                     if u_confirm.button(
                         "Confirm Undo", type="primary", key="bva_undo_confirm_btn"
                     ):
-                        undo_res = execute_undo(conn)
+                        undo_res = execute_undo(conn, remote_client=remote_client)
                         st.session_state["bva_undo_pending_confirm"] = False
                         if undo_res.ok and undo_res.result is not None:
                             st.session_state["bva_action_message"] = (

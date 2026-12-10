@@ -34,8 +34,11 @@ from bva.services import (
     LedgerError,
     NotFoundError,
     Proposal,
+    ProposalLine,
     ProposalStore,
+    StockWarning,
     Transaction,
+    TransactionLine,
     TransactionResult,
     add_item,
     cancel_proposal,
@@ -55,6 +58,7 @@ from bva.services import (
     undo_last_transaction,
     update_item_stock,
 )
+from bva.ui.remote import RemoteAPIClient, RemoteAPIError
 
 
 @dataclass(frozen=True, slots=True)
@@ -1512,6 +1516,7 @@ def transcribe_audio(
     transcriber: Transcriber | None,
     *,
     filename: str = "audio.wav",
+    remote_client: RemoteAPIClient | None = None,
 ) -> TranscribeUIResult:
     """Validate audio bytes, build DB glossary, and transcribe without crashing."""
     if not audio_bytes:
@@ -1521,6 +1526,21 @@ def transcribe_audio(
             ok=False,
             error=f"Audio file exceeds {MAX_AUDIO_BYTES // (1024 * 1024)} MB limit.",
         )
+    if remote_client is not None:
+        try:
+            resp = remote_client.transcribe(audio_bytes, filename=filename)
+        except RemoteAPIError as exc:
+            return TranscribeUIResult(ok=False, error=str(exc))
+        if not resp.get("ok"):
+            return TranscribeUIResult(
+                ok=False,
+                error=str(resp.get("error") or "Transcription failed."),
+            )
+        cleaned_remote = str(resp.get("transcript", "")).strip()
+        if not cleaned_remote:
+            return TranscribeUIResult(ok=False, error="No speech detected in audio.")
+        return TranscribeUIResult(ok=True, transcript=cleaned_remote)
+
     if transcriber is None:
         return TranscribeUIResult(
             ok=False,
@@ -1682,6 +1702,146 @@ def _build_credit_sale_result(
     )
 
 
+def _proposal_to_remote_payload(proposal: Proposal) -> dict[str, Any]:
+    """Convert a mirror-resolved Proposal into a structured POST /proposals payload."""
+    payload: dict[str, Any] = {
+        "type": proposal.type,
+        "source_text": proposal.source_text,
+    }
+    if proposal.customer_id is not None:
+        payload["customer_id"] = proposal.customer_id
+    elif proposal.pending_customer_name:
+        payload["new_customer_name"] = proposal.pending_customer_name
+        if proposal.pending_customer_phone:
+            payload["new_customer_phone"] = proposal.pending_customer_phone
+
+    if proposal.type == "payment_received":
+        payload["amount"] = proposal.total_amount
+    else:
+        payload["lines"] = [
+            {
+                "item_id": line.item_id,
+                "quantity": str(line.quantity),
+                "unit": line.unit,
+            }
+            for line in proposal.lines
+        ]
+    return payload
+
+
+def _proposal_from_remote(data: dict[str, Any]) -> Proposal:
+    """Build a UI Proposal dataclass from a backend ProposalResponse JSON dict."""
+    lines = tuple(
+        ProposalLine(
+            item_id=int(line["item_id"]),
+            item_name=str(line["item_name"]),
+            unit=str(line["unit"]),
+            quantity=Decimal(str(line["quantity"])),
+            unit_price=int(line["unit_price"]),
+            line_total=int(line["line_total"]),
+        )
+        for line in data.get("lines", [])
+    )
+    return Proposal(
+        proposal_id=str(data["proposal_id"]),
+        type=str(data["type"]),
+        customer_id=int(data["customer_id"]) if data.get("customer_id") is not None else None,
+        customer_name=data.get("customer_name"),
+        lines=lines,
+        total_amount=int(data["total_amount"]),
+        source_text=str(data.get("source_text", "")),
+        status=str(data["status"]),
+        created_at=str(data["created_at"]),
+        expires_at=str(data["expires_at"]),
+        transaction_id=(
+            int(data["transaction_id"]) if data.get("transaction_id") is not None else None
+        ),
+        pending_customer_name=data.get("pending_customer_name"),
+        pending_customer_phone=data.get("pending_customer_phone"),
+    )
+
+
+def _undo_proposal_from_remote(data: dict[str, Any]) -> UndoProposal:
+    """Build an UndoProposal dataclass from a backend UndoPreviewResponse JSON dict."""
+    return UndoProposal(
+        proposal_id=str(data["proposal_id"]),
+        action="undo_last",
+        source_text=str(data.get("source_text", "undo")),
+        status=str(data["status"]),
+        created_at=str(data["created_at"]),
+        expires_at=str(data["expires_at"]),
+        transaction_id=(
+            int(data["transaction_id"]) if data.get("transaction_id") is not None else None
+        ),
+    )
+
+
+def _transaction_from_remote(data: dict[str, Any]) -> Transaction:
+    """Build a Transaction dataclass from a backend TransactionResponse JSON dict."""
+    lines = tuple(
+        TransactionLine(
+            id=int(line["id"]),
+            transaction_id=int(line["transaction_id"]),
+            item_id=int(line["item_id"]),
+            quantity=Decimal(str(line["quantity"])),
+            unit_price=int(line["unit_price"]),
+            line_total=int(line["line_total"]),
+        )
+        for line in data.get("lines", [])
+    )
+    return Transaction(
+        id=int(data["id"]),
+        timestamp=str(data["timestamp"]),
+        type=str(data["type"]),
+        customer_id=int(data["customer_id"]) if data.get("customer_id") is not None else None,
+        total_amount=int(data["total_amount"]),
+        reverses_id=int(data["reverses_id"]) if data.get("reverses_id") is not None else None,
+        source_text=str(data.get("source_text", "")),
+        confirmed_at=str(data["confirmed_at"]),
+        lines=lines,
+    )
+
+
+def _transaction_result_from_remote(data: dict[str, Any]) -> TransactionResult:
+    """Build a TransactionResult from a backend UndoResponse JSON dict."""
+    warnings = tuple(
+        StockWarning(
+            item_id=int(w["item_id"]),
+            item_name=str(w["item_name"]),
+            stock=Decimal(str(w["stock"])),
+            reorder_level=Decimal(str(w["reorder_level"])),
+        )
+        for w in data.get("low_stock_warnings", [])
+    )
+    return TransactionResult(
+        transaction=_transaction_from_remote(data["transaction"]),
+        low_stock_warnings=warnings,
+    )
+
+
+def _confirm_result_from_remote(data: dict[str, Any]) -> ConfirmProposalResult:
+    """Build a ConfirmProposalResult from a backend CommitResponse JSON dict."""
+    return ConfirmProposalResult(
+        proposal=_proposal_from_remote(data["proposal"]),
+        transaction_result=_transaction_result_from_remote(data),
+    )
+
+
+def _stage_proposal_remotely(
+    store: ProposalStore,
+    local_proposal: Proposal,
+    remote_client: RemoteAPIClient,
+) -> Proposal:
+    """Discard ephemeral local proposal and stage it on the backend via POST /proposals."""
+    try:
+        cancel_proposal(store, local_proposal.proposal_id)
+    except LedgerError:
+        pass
+    payload = _proposal_to_remote_payload(local_proposal)
+    remote_data = remote_client.create_proposal(payload)
+    return _proposal_from_remote(remote_data)
+
+
 def process_command(
     conn: sqlite3.Connection,
     store: ProposalStore,
@@ -1693,13 +1853,25 @@ def process_command(
     selected_customer_id: int | None = None,
     create_new_customer_name: str | None = None,
     new_customer_phone: str | None = None,
+    remote_client: RemoteAPIClient | None = None,
 ) -> ProcessUIResult:
     """Parse a command via parse_command_hybrid and build a preview or read-only answer."""
     parsed = parse_command_hybrid(conn, text, llm_client)
     source: Literal["rules", "llm"] = parsed.source
 
+    if parsed.intent == "undo" and parsed.is_ready and remote_client is not None:
+        try:
+            undo_data = remote_client.undo_preview(source_text=text)
+        except RemoteAPIError as exc:
+            return ProcessUIResult(parsed=parsed, source=source, error=str(exc))
+        return ProcessUIResult(
+            parsed=parsed,
+            source=source,
+            undo_proposal=_undo_proposal_from_remote(undo_data),
+        )
+
     if parsed.intent == "credit_sale":
-        return _build_credit_sale_result(
+        res = _build_credit_sale_result(
             conn,
             store,
             parsed,
@@ -1710,12 +1882,26 @@ def process_command(
             create_new_customer_name=create_new_customer_name,
             new_customer_phone=new_customer_phone,
         )
+        if res.proposal is not None and remote_client is not None:
+            try:
+                remote_prop = _stage_proposal_remotely(
+                    store, res.proposal, remote_client
+                )
+            except RemoteAPIError as exc:
+                return ProcessUIResult(parsed=parsed, source=source, error=str(exc))
+            return ProcessUIResult(parsed=parsed, source=source, proposal=remote_prop)
+        return res
 
     if parsed.intent in WRITE_INTENTS and parsed.is_ready:
         try:
             proposal = proposal_from_parsed(conn, store, parsed)
         except LedgerError as exc:
             return ProcessUIResult(parsed=parsed, source=source, error=str(exc))
+        if remote_client is not None:
+            try:
+                proposal = _stage_proposal_remotely(store, proposal, remote_client)
+            except RemoteAPIError as exc:
+                return ProcessUIResult(parsed=parsed, source=source, error=str(exc))
         return ProcessUIResult(parsed=parsed, source=source, proposal=proposal)
 
     if parsed.understood and parsed.is_ready:
@@ -1737,6 +1923,7 @@ def process_command_agent(
     selected_customer_id: int | None = None,
     create_new_customer_name: str | None = None,
     new_customer_phone: str | None = None,
+    remote_client: RemoteAPIClient | None = None,
 ) -> ProcessUIResult:
     """Run the tool-calling agent (with rules fallback) and map to ProcessUIResult."""
     res = run_agent(
@@ -1757,7 +1944,7 @@ def process_command_agent(
                 cancel_proposal(store, res.proposal.proposal_id)
             except LedgerError:
                 pass
-        return _build_credit_sale_result(
+        credit_res = _build_credit_sale_result(
             conn,
             store,
             res.parsed,
@@ -1769,12 +1956,62 @@ def process_command_agent(
             create_new_customer_name=create_new_customer_name,
             new_customer_phone=new_customer_phone,
         )
+        if credit_res.proposal is not None and remote_client is not None:
+            try:
+                remote_prop = _stage_proposal_remotely(
+                    store, credit_res.proposal, remote_client
+                )
+            except RemoteAPIError as exc:
+                return ProcessUIResult(
+                    parsed=res.parsed,
+                    source=res.parsed.source,
+                    error=str(exc),
+                    used_fallback=res.used_fallback,
+                )
+            return ProcessUIResult(
+                parsed=res.parsed,
+                source=res.parsed.source,
+                proposal=remote_prop,
+                used_fallback=res.used_fallback,
+            )
+        return credit_res
+
+    final_proposal = res.proposal
+    final_undo = res.undo_proposal
+    if remote_client is not None:
+        if final_proposal is not None:
+            try:
+                final_proposal = _stage_proposal_remotely(
+                    store, final_proposal, remote_client
+                )
+            except RemoteAPIError as exc:
+                return ProcessUIResult(
+                    parsed=res.parsed,
+                    source=res.parsed.source,
+                    error=str(exc),
+                    used_fallback=res.used_fallback,
+                )
+        if final_undo is not None:
+            try:
+                cancel_undo_proposal(undo_store, final_undo.proposal_id)
+            except LedgerError:
+                pass
+            try:
+                undo_data = remote_client.undo_preview(source_text=final_undo.source_text)
+                final_undo = _undo_proposal_from_remote(undo_data)
+            except RemoteAPIError as exc:
+                return ProcessUIResult(
+                    parsed=res.parsed,
+                    source=res.parsed.source,
+                    error=str(exc),
+                    used_fallback=res.used_fallback,
+                )
 
     return ProcessUIResult(
         parsed=res.parsed,
         source=res.parsed.source,
-        proposal=res.proposal,
-        undo_proposal=res.undo_proposal,
+        proposal=final_proposal,
+        undo_proposal=final_undo,
         answer=res.answer,
         error=res.error,
         used_fallback=res.used_fallback,
@@ -1782,9 +2019,20 @@ def process_command_agent(
 
 
 def confirm_ui_undo(
-    conn: sqlite3.Connection, undo_store: UndoProposalStore, proposal_id: str
+    conn: sqlite3.Connection,
+    undo_store: UndoProposalStore,
+    proposal_id: str,
+    *,
+    remote_client: RemoteAPIClient | None = None,
 ) -> UndoUIResult:
     """Confirm a pending UndoProposal and execute undo_last_transaction."""
+    if remote_client is not None:
+        try:
+            data = remote_client.confirm_undo(proposal_id)
+        except RemoteAPIError as exc:
+            return UndoUIResult(ok=False, error=str(exc))
+        return UndoUIResult(ok=True, result=_transaction_result_from_remote(data))
+
     try:
         res = confirm_undo_proposal(conn, undo_store, proposal_id)
     except LedgerError as exc:
@@ -1792,8 +2040,20 @@ def confirm_ui_undo(
     return UndoUIResult(ok=True, result=res)
 
 
-def cancel_ui_undo(undo_store: UndoProposalStore, proposal_id: str) -> UndoUIResult:
+def cancel_ui_undo(
+    undo_store: UndoProposalStore,
+    proposal_id: str,
+    *,
+    remote_client: RemoteAPIClient | None = None,
+) -> UndoUIResult:
     """Cancel a pending UndoProposal without modifying the ledger."""
+    if remote_client is not None:
+        try:
+            remote_client.cancel_undo(proposal_id)
+        except RemoteAPIError as exc:
+            return UndoUIResult(ok=False, error=str(exc))
+        return UndoUIResult(ok=True)
+
     try:
         cancel_undo_proposal(undo_store, proposal_id)
     except LedgerError as exc:
@@ -1802,9 +2062,20 @@ def cancel_ui_undo(undo_store: UndoProposalStore, proposal_id: str) -> UndoUIRes
 
 
 def confirm_ui_proposal(
-    conn: sqlite3.Connection, store: ProposalStore, proposal_id: str
+    conn: sqlite3.Connection,
+    store: ProposalStore,
+    proposal_id: str,
+    *,
+    remote_client: RemoteAPIClient | None = None,
 ) -> ConfirmUIResult:
     """Confirm a pending proposal through the Phase 2 confirm_proposal service."""
+    if remote_client is not None:
+        try:
+            data = remote_client.confirm_proposal(proposal_id)
+        except RemoteAPIError as exc:
+            return ConfirmUIResult(ok=False, error=str(exc))
+        return ConfirmUIResult(ok=True, result=_confirm_result_from_remote(data))
+
     try:
         res = confirm_proposal(conn, store, proposal_id)
     except LedgerError as exc:
@@ -1812,8 +2083,20 @@ def confirm_ui_proposal(
     return ConfirmUIResult(ok=True, result=res)
 
 
-def cancel_ui_proposal(store: ProposalStore, proposal_id: str) -> CancelUIResult:
+def cancel_ui_proposal(
+    store: ProposalStore,
+    proposal_id: str,
+    *,
+    remote_client: RemoteAPIClient | None = None,
+) -> CancelUIResult:
     """Cancel a pending proposal through the Phase 2 cancel_proposal service."""
+    if remote_client is not None:
+        try:
+            data = remote_client.cancel_proposal(proposal_id)
+        except RemoteAPIError as exc:
+            return CancelUIResult(ok=False, error=str(exc))
+        return CancelUIResult(ok=True, proposal=_proposal_from_remote(data))
+
     try:
         prop = cancel_proposal(store, proposal_id)
     except LedgerError as exc:
@@ -1821,8 +2104,20 @@ def cancel_ui_proposal(store: ProposalStore, proposal_id: str) -> CancelUIResult
     return CancelUIResult(ok=True, proposal=prop)
 
 
-def execute_undo(conn: sqlite3.Connection) -> UndoUIResult:
+def execute_undo(
+    conn: sqlite3.Connection,
+    *,
+    remote_client: RemoteAPIClient | None = None,
+) -> UndoUIResult:
     """Undo the last non-reversed transaction, returning a clear error result if none exists."""
+    if remote_client is not None:
+        try:
+            preview = remote_client.undo_preview(source_text="undo")
+            data = remote_client.confirm_undo(str(preview["proposal_id"]))
+        except RemoteAPIError as exc:
+            return UndoUIResult(ok=False, error=str(exc))
+        return UndoUIResult(ok=True, result=_transaction_result_from_remote(data))
+
     try:
         res = undo_last_transaction(conn)
     except LedgerError as exc:
@@ -1875,8 +2170,31 @@ def add_stock_item_ui(
     price: int,
     stock: Decimal | int | float | str,
     reorder_level: Decimal | int | float | str = 0,
+    remote_client: RemoteAPIClient | None = None,
 ) -> StockActionUIResult:
     """Add a new catalogue item from the Stock tab without raising."""
+    if remote_client is not None:
+        try:
+            data = remote_client.create_item(
+                {
+                    "name": name,
+                    "unit": unit,
+                    "price": int(price),
+                    "stock": str(stock),
+                    "reorder_level": str(reorder_level),
+                }
+            )
+        except RemoteAPIError as exc:
+            return StockActionUIResult(ok=False, error=str(exc))
+        return StockActionUIResult(
+            ok=True,
+            action="added",
+            message=(
+                f"Added item '{data['name']}' ({data['stock']} {data['unit']} "
+                f"@ Rs {data['price']}/{data['unit']})."
+            ),
+        )
+
     try:
         item = add_item(
             conn,
@@ -1900,8 +2218,20 @@ def update_stock_quantity_ui(
     *,
     item_id: int,
     new_stock: Decimal | int | float | str,
+    remote_client: RemoteAPIClient | None = None,
 ) -> StockActionUIResult:
     """Update stock quantity for an existing catalogue item without raising."""
+    if remote_client is not None:
+        try:
+            data = remote_client.update_stock(item_id, str(new_stock))
+        except RemoteAPIError as exc:
+            return StockActionUIResult(ok=False, error=str(exc))
+        return StockActionUIResult(
+            ok=True,
+            action="updated",
+            message=f"Updated '{data['name']}' stock to {data['stock']} {data['unit']}.",
+        )
+
     try:
         item = update_item_stock(conn, item_id, new_stock)
     except LedgerError as exc:
@@ -1917,8 +2247,31 @@ def delete_stock_item_ui(
     conn: sqlite3.Connection,
     *,
     item_id: int,
+    remote_client: RemoteAPIClient | None = None,
 ) -> StockActionUIResult:
     """Delete an unused item or archive it (is_active=0) if referenced by transaction_lines."""
+    if remote_client is not None:
+        try:
+            data = remote_client.archive_item(item_id)
+        except RemoteAPIError as exc:
+            return StockActionUIResult(ok=False, error=str(exc))
+        action = str(data.get("action", "deleted"))
+        item_name = str(data["item"]["name"])
+        if action == "archived":
+            return StockActionUIResult(
+                ok=True,
+                action="archived",
+                message=(
+                    f"Archived '{item_name}' (has historical transactions; "
+                    "ledger history preserved)."
+                ),
+            )
+        return StockActionUIResult(
+            ok=True,
+            action="deleted",
+            message=f"Deleted unused item '{item_name}'.",
+        )
+
     try:
         res = delete_or_archive_item(conn, item_id)
     except LedgerError as exc:
