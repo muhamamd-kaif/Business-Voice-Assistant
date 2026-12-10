@@ -13,7 +13,9 @@ from fastapi.responses import JSONResponse
 
 from bva.api.routes import router
 from bva.api.schemas import ProposalResponse
+from bva.asr import Transcriber
 from bva.db import connect, init_db
+from bva.mcp_server.tools import UndoProposalStore
 from bva.services import (
     InsufficientStockError,
     NotFoundError,
@@ -37,6 +39,7 @@ def create_app(
     proposal_ttl_seconds: int = 300,
     now_fn: Callable[[], datetime] | None = None,
     seed_defaults: bool = False,
+    transcriber: Transcriber | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application with an initialized SQLite DB."""
     resolved_db_path = Path(
@@ -54,6 +57,10 @@ def create_app(
         ttl_seconds=proposal_ttl_seconds,
         now_fn=now_fn,
     )
+    app.state.undo_store = UndoProposalStore(
+        ttl_seconds=proposal_ttl_seconds,
+    )
+    app.state.transcriber = transcriber
 
     @app.exception_handler(NotFoundError)
     async def _handle_not_found(_request: Request, exc: NotFoundError) -> JSONResponse:

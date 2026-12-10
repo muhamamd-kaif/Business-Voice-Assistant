@@ -6,7 +6,16 @@ from datetime import date
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
+
+from bva.mcp_server.tools import UndoProposal
 
 from bva.services.types import (
     ConfirmProposalResult,
@@ -49,6 +58,8 @@ class ItemCreateRequest(BaseModel):
 class ItemResponse(BaseModel):
     """Serialized catalogue item."""
 
+    model_config = ConfigDict(extra="forbid")
+
     id: StrictInt
     name: str
     aliases: list[str]
@@ -56,6 +67,7 @@ class ItemResponse(BaseModel):
     price: StrictInt
     stock: Decimal
     reorder_level: Decimal
+    is_active: bool = True
 
     @classmethod
     def from_domain(cls, item: Item) -> ItemResponse:
@@ -67,7 +79,30 @@ class ItemResponse(BaseModel):
             price=item.price,
             stock=item.stock,
             reorder_level=item.reorder_level,
+            is_active=item.is_active,
         )
+
+
+class StockUpdateRequest(BaseModel):
+    """Payload to update an item's stock quantity."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    stock: Decimal
+
+    @field_validator("stock", mode="before")
+    @classmethod
+    def _reject_bool_stock(cls, v: object) -> object:
+        return _reject_bool_quantity(v)
+
+
+class ArchiveItemResponse(BaseModel):
+    """Response for POST /items/{item_id}/archive."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["deleted", "archived"]
+    item: ItemResponse
 
 
 class ItemStockResponse(BaseModel):
@@ -119,7 +154,7 @@ class ProposalLineRequest(BaseModel):
 
     item_id: StrictInt = Field(gt=0)
     quantity: Decimal | StrictInt | str
-    unit_cost: StrictInt | None = Field(default=None, ge=0)
+    unit: str | None = None
 
     @field_validator("quantity", mode="before")
     @classmethod
@@ -134,13 +169,30 @@ class ProposalCreateRequest(BaseModel):
 
     type: Literal["credit_sale", "cash_sale", "payment_received", "stock_purchase"]
     customer_id: StrictInt | None = Field(default=None, gt=0)
+    new_customer_name: str | None = None
+    new_customer_phone: str | None = None
     lines: list[ProposalLineRequest] = Field(default_factory=list)
     amount: StrictInt | None = Field(default=None, gt=0)
     source_text: str = ""
 
+    @model_validator(mode="after")
+    def _validate_customer_target(self) -> ProposalCreateRequest:
+        has_name = bool(self.new_customer_name and self.new_customer_name.strip())
+        if self.customer_id is not None and has_name:
+            raise ValueError(
+                "Specify at most one of customer_id or new_customer_name, not both."
+            )
+        if self.type == "credit_sale" and self.customer_id is None and not has_name:
+            raise ValueError(
+                "credit_sale requires either customer_id or new_customer_name."
+            )
+        return self
+
 
 class ProposalLineResponse(BaseModel):
     """Catalogue-priced line preview in a proposal."""
+
+    model_config = ConfigDict(extra="forbid")
 
     item_id: StrictInt
     item_name: str
@@ -164,14 +216,18 @@ class ProposalLineResponse(BaseModel):
 class ProposalResponse(BaseModel):
     """Serialized proposal preview and lifecycle state."""
 
+    model_config = ConfigDict(extra="forbid")
+
     proposal_id: str
     type: str
     customer_id: StrictInt | None
     customer_name: str | None
+    pending_customer_name: str | None = None
+    pending_customer_phone: str | None = None
     lines: list[ProposalLineResponse]
     total_amount: StrictInt
     source_text: str
-    status: str
+    status: Literal["pending", "confirmed", "cancelled", "expired"]
     created_at: str
     expires_at: str
     transaction_id: StrictInt | None = None
@@ -183,10 +239,12 @@ class ProposalResponse(BaseModel):
             type=proposal.type,
             customer_id=proposal.customer_id,
             customer_name=proposal.customer_name,
+            pending_customer_name=proposal.pending_customer_name,
+            pending_customer_phone=proposal.pending_customer_phone,
             lines=[ProposalLineResponse.from_domain(line) for line in proposal.lines],
             total_amount=proposal.total_amount,
             source_text=proposal.source_text,
-            status=proposal.status,
+            status=proposal.status,  # type: ignore[arg-type]
             created_at=proposal.created_at,
             expires_at=proposal.expires_at,
             transaction_id=proposal.transaction_id,
@@ -312,3 +370,55 @@ class DailySummaryResponse(BaseModel):
             payments_received=summary.payments_received,
             transaction_count=summary.transaction_count,
         )
+
+
+class SnapshotResponse(BaseModel):
+    """Read-only full state snapshot for split-architecture clients."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[ItemResponse]
+    customers: list[CustomerResponse]
+    transactions: list[TransactionResponse]
+
+
+class UndoPreviewRequest(BaseModel):
+    """Request to stage an uncommitted undo proposal."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_text: str = "undo"
+
+
+class UndoPreviewResponse(BaseModel):
+    """Serialized undo proposal preview and lifecycle state."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    proposal_id: str
+    status: Literal["pending", "confirmed", "cancelled", "expired"]
+    source_text: str
+    created_at: str
+    expires_at: str
+    transaction_id: StrictInt | None = None
+
+    @classmethod
+    def from_domain(cls, proposal: UndoProposal) -> UndoPreviewResponse:
+        return cls(
+            proposal_id=proposal.proposal_id,
+            status=proposal.status,  # type: ignore[arg-type]
+            source_text=proposal.source_text,
+            created_at=proposal.created_at,
+            expires_at=proposal.expires_at,
+            transaction_id=proposal.transaction_id,
+        )
+
+
+class TranscribeResponse(BaseModel):
+    """Response for POST /transcribe."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool
+    transcript: str = ""
+    error: str | None = None

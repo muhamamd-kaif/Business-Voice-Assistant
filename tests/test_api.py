@@ -330,3 +330,152 @@ def test_create_app_seed_defaults_flag_and_env(
     env_client = TestClient(create_app(env_db))
     assert len(env_client.get("/items").json()) == len(items)
     assert env_client.get("/customers").json() == []
+
+
+def test_phase1_snapshot_proposals_validation_undo_stock_and_transcribe(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from bva.asr import FakeTranscriber
+
+    monkeypatch.delenv("BVA_SEED_DEFAULTS", raising=False)
+    db_path = tmp_path / "phase1.db"
+    client = TestClient(
+        create_app(
+            db_path,
+            seed_defaults=True,
+            transcriber=FakeTranscriber(transcript="Ali ko 2 kilo chawal udhaar"),
+        )
+    )
+
+    snap0 = client.get("/snapshot")
+    assert snap0.status_code == 200
+    snap0_data = snap0.json()
+    assert len(snap0_data["items"]) > 0
+    assert all("is_active" in it for it in snap0_data["items"])
+    assert snap0_data["customers"] == []
+    assert snap0_data["transactions"] == []
+
+    chawal = next(it for it in snap0_data["items"] if it["name"] == "chawal")
+    namak = next(it for it in snap0_data["items"] if it["name"] == "namak")
+
+    # POST /proposals validation: reject both customer_id and new_customer_name
+    both_res = client.post(
+        "/proposals",
+        json={
+            "type": "credit_sale",
+            "customer_id": 1,
+            "new_customer_name": "Bilal",
+            "lines": [{"item_id": chawal["id"], "quantity": 1, "unit": "kg"}],
+        },
+    )
+    assert both_res.status_code == 422
+
+    # POST /proposals validation: credit_sale requires a customer
+    no_cust_res = client.post(
+        "/proposals",
+        json={
+            "type": "credit_sale",
+            "lines": [{"item_id": chawal["id"], "quantity": 1, "unit": "kg"}],
+        },
+    )
+    assert no_cust_res.status_code == 422
+
+    # POST /proposals validation: unit_cost rejected by extra="forbid"
+    unit_cost_res = client.post(
+        "/proposals",
+        json={
+            "type": "cash_sale",
+            "lines": [{"item_id": chawal["id"], "quantity": 1, "unit_cost": 100}],
+        },
+    )
+    assert unit_cost_res.status_code == 422
+
+    # POST /proposals validation: mismatched unit rejected
+    bad_unit_res = client.post(
+        "/proposals",
+        json={
+            "type": "cash_sale",
+            "lines": [{"item_id": chawal["id"], "quantity": 1, "unit": "litre"}],
+        },
+    )
+    assert bad_unit_res.status_code == 400
+
+    # New customer on credit_sale: preview writes nothing until confirm
+    prop_res = client.post(
+        "/proposals",
+        json={
+            "type": "credit_sale",
+            "new_customer_name": "Bilal",
+            "new_customer_phone": "0300-1112223",
+            "lines": [{"item_id": chawal["id"], "quantity": "2", "unit": "kg"}],
+            "source_text": "Bilal ko 2 kg chawal udhaar",
+        },
+    )
+    assert prop_res.status_code == 201
+    prop = prop_res.json()
+    assert prop["status"] == "pending"
+    assert prop["pending_customer_name"] == "Bilal"
+    assert prop["total_amount"] == chawal["price"] * 2
+    assert client.get("/snapshot").json()["customers"] == []
+    assert client.get("/snapshot").json()["transactions"] == []
+
+    conf_res = client.post(f"/proposals/{prop['proposal_id']}/confirm")
+    assert conf_res.status_code == 200
+    assert conf_res.json()["transaction"]["total_amount"] == chawal["price"] * 2
+
+    # Undo preview + cancel (no reversal), then preview + confirm (inserts reversal)
+    up_cancel = client.post("/undo/preview", json={"source_text": "undo"})
+    assert up_cancel.status_code == 201
+    up_cancel_id = up_cancel.json()["proposal_id"]
+    assert client.post(f"/undo/{up_cancel_id}/cancel").json()["status"] == "cancelled"
+    assert len(client.get("/snapshot").json()["transactions"]) == 1
+
+    up_ok = client.post("/undo/preview")
+    assert up_ok.status_code == 201
+    up_ok_id = up_ok.json()["proposal_id"]
+    undo_conf = client.post(f"/undo/{up_ok_id}/confirm")
+    assert undo_conf.status_code == 200
+    assert undo_conf.json()["transaction"]["reverses_id"] is not None
+
+    snap1 = client.get("/snapshot").json()
+    assert len(snap1["transactions"]) == 2
+    assert snap1["transactions"][1]["reverses_id"] == snap1["transactions"][0]["id"]
+
+    # Stock: PATCH /items/{id}/stock and POST /items/{id}/archive (archive vs delete)
+    upd_stock = client.patch(
+        f"/items/{chawal['id']}/stock", json={"stock": "75.5"}
+    )
+    assert upd_stock.status_code == 200
+    assert upd_stock.json()["stock"] == "75.5"
+
+    arch_used = client.post(f"/items/{chawal['id']}/archive")
+    assert arch_used.status_code == 200
+    assert arch_used.json()["action"] == "archived"
+    assert arch_used.json()["item"]["is_active"] is False
+
+    arch_unused = client.post(f"/items/{namak['id']}/archive")
+    assert arch_unused.status_code == 200
+    assert arch_unused.json()["action"] == "deleted"
+
+    # Transcribe: empty audio -> ok=False; valid audio -> ok=True
+    empty_t = client.post(
+        "/transcribe", files={"file": ("empty.webm", b"", "audio/webm")}
+    )
+    assert empty_t.status_code == 200
+    assert empty_t.json()["ok"] is False
+
+    ok_t = client.post(
+        "/transcribe", files={"file": ("voice.webm", b"fake-audio-bytes", "audio/webm")}
+    )
+    assert ok_t.status_code == 200
+    assert ok_t.json()["ok"] is True
+    assert ok_t.json()["transcript"] == "Ali ko 2 kilo chawal udhaar"
+
+    # Missing GROQ_API_KEY without fake transcriber returns ok=False safely
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    no_key_client = TestClient(create_app(db_path))
+    no_key_t = no_key_client.post(
+        "/transcribe", files={"file": ("voice.webm", b"fake-audio-bytes", "audio/webm")}
+    )
+    assert no_key_t.status_code == 200
+    assert no_key_t.json()["ok"] is False

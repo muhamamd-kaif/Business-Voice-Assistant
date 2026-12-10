@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from fastapi import Request
 
 from bva.db import connect
+from bva.mcp_server.tools import UndoProposalStore
 from bva.services import ProposalStore
 
 
@@ -23,3 +24,8 @@ def get_db(request: Request) -> Iterator[sqlite3.Connection]:
 def get_proposal_store(request: Request) -> ProposalStore:
     """Return the application's thread-safe ProposalStore."""
     return request.app.state.proposal_store
+
+
+def get_undo_store(request: Request) -> UndoProposalStore:
+    """Return the application's thread-safe UndoProposalStore."""
+    return request.app.state.undo_store
