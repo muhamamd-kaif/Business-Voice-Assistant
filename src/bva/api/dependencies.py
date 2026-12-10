@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import Depends, Header, HTTPException, Request
+from fastapi import Depends, HTTPException, Request, Security
+from fastapi.security import APIKeyHeader
 
 from bva.db import connect, init_db
 from bva.mcp_server.tools import UndoProposalStore
@@ -23,6 +24,11 @@ SESSION_HEADER_NAME = "X-BVA-Session"
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 DEFAULT_MAX_SESSIONS = 64
 DEFAULT_SESSION_TTL_SECONDS = 3600.0
+_session_header_scheme = APIKeyHeader(
+    name=SESSION_HEADER_NAME,
+    auto_error=False,
+    description="Optional per-session workspace ID (8-64 chars: A-Za-z0-9_-).",
+)
 
 
 def validate_session_id(raw: str | None) -> str | None:
@@ -143,11 +149,7 @@ class SessionManager:
 
 def get_session_entry(
     request: Request,
-    x_bva_session: str | None = Header(
-        default=None,
-        alias=SESSION_HEADER_NAME,
-        description="Optional per-session workspace ID (8-64 chars: A-Za-z0-9_-).",
-    ),
+    x_bva_session: str | None = Security(_session_header_scheme),
 ) -> SessionEntry | None:
     """Resolve optional X-BVA-Session header into an isolated SessionEntry."""
     session_id = validate_session_id(x_bva_session)
