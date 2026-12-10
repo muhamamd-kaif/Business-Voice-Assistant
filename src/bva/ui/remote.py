@@ -28,6 +28,7 @@ class RemoteAPIClient:
         self,
         base_url: str,
         *,
+        session_id: str | None = None,
         timeout: float = 15.0,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
@@ -35,12 +36,17 @@ class RemoteAPIClient:
         if not clean_url:
             raise ValueError("API_BASE_URL must not be empty.")
         self.base_url = clean_url
+        self.session_id = session_id.strip() if session_id and session_id.strip() else None
         self.timeout = timeout
         self._transport = transport
 
     def _client(self) -> httpx.Client:
+        headers: dict[str, str] = {}
+        if self.session_id is not None:
+            headers["X-BVA-Session"] = self.session_id
         return httpx.Client(
             base_url=self.base_url,
+            headers=headers,
             timeout=self.timeout,
             transport=self._transport,
         )
@@ -146,12 +152,14 @@ class RemoteAPIClient:
         )
 
 
-def get_remote_client_from_env() -> RemoteAPIClient | None:
+def get_remote_client_from_env(
+    *, session_id: str | None = None
+) -> RemoteAPIClient | None:
     """Return a RemoteAPIClient when API_BASE_URL is configured, else None (local mode)."""
     base_url = os.environ.get("API_BASE_URL", "").strip()
     if not base_url:
         return None
-    return RemoteAPIClient(base_url)
+    return RemoteAPIClient(base_url, session_id=session_id)
 
 
 def build_mirror_conn(snapshot: dict[str, Any]) -> sqlite3.Connection:

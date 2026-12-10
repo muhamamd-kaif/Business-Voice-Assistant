@@ -479,3 +479,133 @@ def test_phase1_snapshot_proposals_validation_undo_stock_and_transcribe(
     )
     assert no_key_t.status_code == 200
     assert no_key_t.json()["ok"] is False
+
+
+def test_session_isolation_across_customers_transactions_proposals_and_undo(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("BVA_SEED_DEFAULTS", raising=False)
+    db_path = tmp_path / "shared_base.db"
+    client = TestClient(create_app(db_path, seed_defaults=True))
+
+    hdr_a = {"X-BVA-Session": "shop_alpha_001"}
+    hdr_b = {"X-BVA-Session": "shop_beta_002"}
+
+    # Invalid session headers rejected with 400 (path traversal / illegal chars / too short)
+    for bad_sid in ("../escape", "a/b", "bad.id", "short", "has space"):
+        bad_res = client.get("/snapshot", headers={"X-BVA-Session": bad_sid})
+        assert bad_res.status_code == 400
+
+    snap_a0 = client.get("/snapshot", headers=hdr_a).json()
+    chawal_a = next(it for it in snap_a0["items"] if it["name"] == "chawal")
+
+    # Session A creates and confirms a credit sale for Ali, then stages an undo preview
+    prop_a = client.post(
+        "/proposals",
+        headers=hdr_a,
+        json={
+            "type": "credit_sale",
+            "new_customer_name": "Ali",
+            "lines": [{"item_id": chawal_a["id"], "quantity": 1, "unit": "kg"}],
+        },
+    ).json()
+
+    # Session B cannot confirm Session A's proposal
+    assert (
+        client.post(
+            f"/proposals/{prop_a['proposal_id']}/confirm", headers=hdr_b
+        ).status_code
+        == 404
+    )
+
+    assert (
+        client.post(
+            f"/proposals/{prop_a['proposal_id']}/confirm", headers=hdr_a
+        ).status_code
+        == 200
+    )
+    undo_a = client.post("/undo/preview", headers=hdr_a).json()
+
+    # Session B cannot confirm Session A's undo proposal
+    assert (
+        client.post(
+            f"/undo/{undo_a['proposal_id']}/confirm", headers=hdr_b
+        ).status_code
+        == 404
+    )
+
+    # Session B still has zero customers and zero transactions
+    snap_b0 = client.get("/snapshot", headers=hdr_b).json()
+    assert snap_b0["customers"] == []
+    assert snap_b0["transactions"] == []
+
+    # Session B creates its own customer Bilal
+    prop_b = client.post(
+        "/proposals",
+        headers=hdr_b,
+        json={
+            "type": "credit_sale",
+            "new_customer_name": "Bilal",
+            "lines": [{"item_id": chawal_a["id"], "quantity": 2, "unit": "kg"}],
+        },
+    ).json()
+    assert (
+        client.post(
+            f"/proposals/{prop_b['proposal_id']}/confirm", headers=hdr_b
+        ).status_code
+        == 200
+    )
+
+    # Session A confirms its undo; Session B is completely unaffected
+    assert (
+        client.post(
+            f"/undo/{undo_a['proposal_id']}/confirm", headers=hdr_a
+        ).status_code
+        == 200
+    )
+
+    snap_a1 = client.get("/snapshot", headers=hdr_a).json()
+    snap_b1 = client.get("/snapshot", headers=hdr_b).json()
+    assert [c["name"] for c in snap_a1["customers"]] == ["Ali"]
+    assert len(snap_a1["transactions"]) == 2
+    assert [c["name"] for c in snap_b1["customers"]] == ["Bilal"]
+    assert len(snap_b1["transactions"]) == 1
+
+    # Omitting X-BVA-Session still uses the isolated default DB
+    snap_default = client.get("/snapshot").json()
+    assert snap_default["customers"] == []
+    assert snap_default["transactions"] == []
+
+
+def test_session_manager_lru_and_ttl_cleanup(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("BVA_SEED_DEFAULTS", raising=False)
+    clock = [100.0]
+    db_path = tmp_path / "base.db"
+    app = create_app(
+        db_path,
+        seed_defaults=True,
+        max_sessions=2,
+        session_ttl_seconds=10.0,
+        session_clock_fn=lambda: clock[0],
+    )
+    client = TestClient(app)
+
+    client.get("/snapshot", headers={"X-BVA-Session": "sess_one_111"})
+    clock[0] = 101.0
+    client.get("/snapshot", headers={"X-BVA-Session": "sess_two_222"})
+    assert (tmp_path / "sessions" / "sess_one_111.db").exists()
+    assert (tmp_path / "sessions" / "sess_two_222.db").exists()
+
+    # Adding a 3rd session evicts LRU sess_one_111
+    clock[0] = 102.0
+    client.get("/snapshot", headers={"X-BVA-Session": "sess_three_333"})
+    assert not (tmp_path / "sessions" / "sess_one_111.db").exists()
+    assert (tmp_path / "sessions" / "sess_two_222.db").exists()
+    assert (tmp_path / "sessions" / "sess_three_333.db").exists()
+
+    # Advancing clock past TTL evicts expired sessions on next request
+    clock[0] = 120.0
+    client.get("/snapshot", headers={"X-BVA-Session": "sess_four_444"})
+    assert not (tmp_path / "sessions" / "sess_two_222.db").exists()
+    assert not (tmp_path / "sessions" / "sess_three_333.db").exists()
+    assert (tmp_path / "sessions" / "sess_four_444.db").exists()

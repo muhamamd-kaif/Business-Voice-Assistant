@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import secrets
 from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
@@ -95,9 +97,39 @@ def _get_transcriber() -> Transcriber | None:
     return st.session_state["bva_transcriber"]
 
 
+_SHOP_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def _get_or_create_shop_session_id() -> str:
+    """Return a URL-safe per-visitor shop session ID, synced to st.query_params['shop']."""
+    raw_qp = st.query_params.get("shop") or st.query_params.get("session")
+    if isinstance(raw_qp, list):
+        raw_qp = raw_qp[0] if raw_qp else None
+    if isinstance(raw_qp, str) and _SHOP_SESSION_RE.fullmatch(raw_qp.strip()):
+        session_id = raw_qp.strip()
+    else:
+        existing = st.session_state.get("bva_shop_session_id")
+        if isinstance(existing, str) and _SHOP_SESSION_RE.fullmatch(existing):
+            session_id = existing
+        else:
+            session_id = secrets.token_urlsafe(12)
+
+    st.session_state["bva_shop_session_id"] = session_id
+    if st.query_params.get("shop") != session_id:
+        st.query_params["shop"] = session_id
+    return session_id
+
+
+def _ui_remote_client() -> RemoteAPIClient | None:
+    """Return a session-scoped RemoteAPIClient when API_BASE_URL is configured."""
+    return get_remote_client_from_env(
+        session_id=_get_or_create_shop_session_id()
+    )
+
+
 def _open_ui_conn(db_path: Path):
     """Open either a remote snapshot mirror (:memory:) or the local SQLite DB."""
-    remote_client = get_remote_client_from_env()
+    remote_client = _ui_remote_client()
     if remote_client is not None:
         snapshot = remote_client.get_snapshot()
         return build_mirror_conn(snapshot)
@@ -117,7 +149,7 @@ def _run_selected_parser(
     new_customer_phone: str | None = None,
 ) -> ProcessUIResult:
     mode = st.session_state.get("bva_parser_mode", "Agent (LLM)")
-    remote_client = get_remote_client_from_env()
+    remote_client = _ui_remote_client()
     if mode == "Rules only":
         return process_command(
             conn,
@@ -672,7 +704,7 @@ def _render_process_result(
                     conn,
                     _get_undo_store(),
                     undo_prop.proposal_id,
-                    remote_client=get_remote_client_from_env(),
+                    remote_client=_ui_remote_client(),
                 )
                 if outcome.ok and outcome.result is not None:
                     st.session_state["bva_action_message"] = (
@@ -695,7 +727,7 @@ def _render_process_result(
                 outcome = cancel_ui_undo(
                     _get_undo_store(),
                     undo_prop.proposal_id,
-                    remote_client=get_remote_client_from_env(),
+                    remote_client=_ui_remote_client(),
                 )
                 if outcome.ok:
                     st.session_state["bva_action_message"] = (
@@ -896,7 +928,7 @@ def _render_process_result(
                 conn,
                 store,
                 prop.proposal_id,
-                remote_client=get_remote_client_from_env(),
+                remote_client=_ui_remote_client(),
             )
             if outcome.ok and outcome.result is not None:
                 st.session_state["bva_action_message"] = (
@@ -921,7 +953,7 @@ def _render_process_result(
             outcome = cancel_ui_proposal(
                 store,
                 prop.proposal_id,
-                remote_client=get_remote_client_from_env(),
+                remote_client=_ui_remote_client(),
             )
             if outcome.ok:
                 st.session_state["bva_action_message"] = (
@@ -1160,7 +1192,7 @@ def render_app(db_path: Path | None = None) -> None:
 
     resolved_db = db_path or Path(os.environ.get("BVA_DB_PATH", "bva.db"))
     store = _get_store()
-    remote_client = get_remote_client_from_env()
+    remote_client = _ui_remote_client()
 
     try:
         conn_ctx = closing(_open_ui_conn(resolved_db))

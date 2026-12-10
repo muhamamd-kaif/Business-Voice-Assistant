@@ -410,3 +410,24 @@ def test_remote_client_errors_and_env_helper(monkeypatch) -> None:
 
     with pytest.raises(ValueError, match="filename"):
         client.transcribe(b"abc", filename="")
+
+
+def test_remote_client_sends_x_bva_session_header(monkeypatch) -> None:
+    seen_headers: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(request.headers.get("X-BVA-Session"))
+        return httpx.Response(200, json=_sample_snapshot())
+
+    client = RemoteAPIClient(
+        "http://testserver",
+        session_id="shop_xyz_999",
+        transport=httpx.MockTransport(handler),
+    )
+    client.get_snapshot()
+    assert seen_headers == ["shop_xyz_999"]
+
+    monkeypatch.setenv("API_BASE_URL", "http://testserver")
+    env_client = get_remote_client_from_env(session_id="shop_env_888")
+    assert env_client is not None
+    assert env_client.session_id == "shop_env_888"

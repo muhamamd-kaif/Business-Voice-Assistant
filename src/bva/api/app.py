@@ -11,6 +11,11 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from bva.api.dependencies import (
+    DEFAULT_MAX_SESSIONS,
+    DEFAULT_SESSION_TTL_SECONDS,
+    SessionManager,
+)
 from bva.api.routes import router
 from bva.api.schemas import ProposalResponse
 from bva.asr import Transcriber
@@ -40,6 +45,9 @@ def create_app(
     now_fn: Callable[[], datetime] | None = None,
     seed_defaults: bool = False,
     transcriber: Transcriber | None = None,
+    max_sessions: int = DEFAULT_MAX_SESSIONS,
+    session_ttl_seconds: float = DEFAULT_SESSION_TTL_SECONDS,
+    session_clock_fn: Callable[[], float] | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application with an initialized SQLite DB."""
     resolved_db_path = Path(
@@ -59,6 +67,15 @@ def create_app(
     )
     app.state.undo_store = UndoProposalStore(
         ttl_seconds=proposal_ttl_seconds,
+    )
+    app.state.session_manager = SessionManager(
+        base_db_path=resolved_db_path,
+        seed_defaults=should_seed,
+        proposal_ttl_seconds=proposal_ttl_seconds,
+        now_fn=now_fn,
+        max_sessions=max_sessions,
+        session_ttl_seconds=session_ttl_seconds,
+        clock_fn=session_clock_fn,
     )
     app.state.transcriber = transcriber
 
