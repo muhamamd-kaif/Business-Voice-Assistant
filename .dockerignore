@@ -1,0 +1,17 @@
+myenv/
+.git/
+.gitignore
+.env
+.env.*
+bva.db*
+eval/
+backup_*
+*.patch
+*.csv
+__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/
+.streamlit/
+scripts/*
+!scripts/docker-entrypoint.sh
