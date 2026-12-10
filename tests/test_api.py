@@ -295,3 +295,38 @@ def test_multithreaded_api_requests_use_request_scoped_connections(
 
     assert len(set(tx_ids)) == 12
     assert client.get(f"/items/{item['id']}/stock").json()["stock"] == "88"
+
+
+def test_create_app_seed_defaults_flag_and_env(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("BVA_SEED_DEFAULTS", raising=False)
+
+    # Default seed_defaults=False leaves items empty
+    empty_db = tmp_path / "empty_default.db"
+    empty_client = TestClient(create_app(empty_db))
+    assert empty_client.get("/items").json() == []
+    assert empty_client.get("/customers").json() == []
+
+    # Explicit seed_defaults=True seeds items only (zero customers, zero transactions)
+    seeded_db = tmp_path / "seeded_flag.db"
+    seeded_client = TestClient(create_app(seeded_db, seed_defaults=True))
+    items = seeded_client.get("/items").json()
+    assert len(items) > 0
+    assert seeded_client.get("/customers").json() == []
+    conn = connect(seeded_db)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM transactions;").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+    # Calling create_app again with seed_defaults=True is idempotent (no duplicate items)
+    re_client = TestClient(create_app(seeded_db, seed_defaults=True))
+    assert len(re_client.get("/items").json()) == len(items)
+
+    # Env var BVA_SEED_DEFAULTS=true also triggers seeding
+    monkeypatch.setenv("BVA_SEED_DEFAULTS", "true")
+    env_db = tmp_path / "seeded_env.db"
+    env_client = TestClient(create_app(env_db))
+    assert len(env_client.get("/items").json()) == len(items)
+    assert env_client.get("/customers").json() == []

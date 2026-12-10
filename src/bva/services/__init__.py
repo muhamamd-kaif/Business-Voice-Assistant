@@ -20,9 +20,11 @@ from bva.services.exceptions import (
     ValidationError,
 )
 from bva.services.inventory import (
+    DEFAULT_CATALOGUE_ITEMS,
     DeleteOrArchiveResult,
     add_item,
     delete_or_archive_item,
+    ensure_default_items_seeded,
     get_item,
     get_item_stock,
     list_items,
@@ -69,6 +71,7 @@ __all__ = [
     "ConfirmProposalResult",
     "Customer",
     "DailySummary",
+    "DEFAULT_CATALOGUE_ITEMS",
     "DeleteOrArchiveResult",
     "InsufficientStockError",
     "Item",
@@ -95,6 +98,7 @@ __all__ = [
     "confirm_proposal",
     "create_proposal",
     "delete_or_archive_item",
+    "ensure_default_items_seeded",
     "find_exact_or_alias_customers",
     "get_customer",
     "get_customer_balance",

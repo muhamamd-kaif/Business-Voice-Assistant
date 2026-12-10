@@ -1543,99 +1543,10 @@ def transcribe_audio(
     return TranscribeUIResult(ok=True, transcript=cleaned)
 
 
-DEFAULT_CATALOGUE_ITEMS: tuple[dict[str, Any], ...] = (
-    {
-        "name": "chawal",
-        "aliases": ("rice", "chaawal", "basmati"),
-        "unit": "kg",
-        "price": 280,
-        "stock": 50,
-        "reorder_level": 10,
-    },
-    {
-        "name": "anday",
-        "aliases": ("eggs", "anda"),
-        "unit": "dozen",
-        "price": 360,
-        "stock": 20,
-        "reorder_level": 5,
-    },
-    {
-        "name": "chini",
-        "aliases": ("sugar", "cheeni"),
-        "unit": "kg",
-        "price": 160,
-        "stock": 40,
-        "reorder_level": 8,
-    },
-    {
-        "name": "atta",
-        "aliases": ("flour", "aata"),
-        "unit": "kg",
-        "price": 150,
-        "stock": 60,
-        "reorder_level": 15,
-    },
-    {
-        "name": "daal chana",
-        "aliases": ("chana dal", "daal"),
-        "unit": "kg",
-        "price": 300,
-        "stock": 25,
-        "reorder_level": 5,
-    },
-    {
-        "name": "cooking oil",
-        "aliases": ("oil", "tail"),
-        "unit": "litre",
-        "price": 520,
-        "stock": 30,
-        "reorder_level": 6,
-    },
-    {
-        "name": "chai patti",
-        "aliases": ("tea", "patti"),
-        "unit": "packet",
-        "price": 450,
-        "stock": 18,
-        "reorder_level": 4,
-    },
-    {
-        "name": "doodh",
-        "aliases": ("milk", "tetra milk"),
-        "unit": "litre",
-        "price": 260,
-        "stock": 24,
-        "reorder_level": 6,
-    },
-    {
-        "name": "namak",
-        "aliases": ("salt",),
-        "unit": "packet",
-        "price": 60,
-        "stock": 35,
-        "reorder_level": 8,
-    },
-    {
-        "name": "sabun",
-        "aliases": ("soap", "bath soap"),
-        "unit": "piece",
-        "price": 120,
-        "stock": 30,
-        "reorder_level": 5,
-    },
+from bva.services.inventory import (
+    DEFAULT_CATALOGUE_ITEMS as DEFAULT_CATALOGUE_ITEMS,
+    ensure_default_items_seeded as ensure_default_items_seeded,
 )
-
-
-def ensure_default_items_seeded(conn: sqlite3.Connection) -> int:
-    """Seed only the default items/stock catalogue when items table is completely empty."""
-    if list_items(conn, include_inactive=True):
-        return 0
-    added = 0
-    for item in DEFAULT_CATALOGUE_ITEMS:
-        add_item(conn, **item)
-        added += 1
-    return added
 
 
 def _collect_disambiguation_candidates(

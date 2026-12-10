@@ -23,7 +23,12 @@ from bva.services import (
     ProposalStore,
     UndoError,
     ValidationError,
+    ensure_default_items_seeded,
 )
+
+
+def _env_true(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def create_app(
@@ -31,13 +36,17 @@ def create_app(
     *,
     proposal_ttl_seconds: int = 300,
     now_fn: Callable[[], datetime] | None = None,
+    seed_defaults: bool = False,
 ) -> FastAPI:
     """Create and configure the FastAPI application with an initialized SQLite DB."""
     resolved_db_path = Path(
         db_path if db_path is not None else os.environ.get("BVA_DB_PATH", "bva.db")
     )
+    should_seed = seed_defaults or _env_true("BVA_SEED_DEFAULTS")
     with closing(connect(resolved_db_path)) as conn:
         init_db(conn)
+        if should_seed:
+            ensure_default_items_seeded(conn)
 
     app = FastAPI(title="Business Voice Assistant API", version="0.1.0")
     app.state.db_path = resolved_db_path
