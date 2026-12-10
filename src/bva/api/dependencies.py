@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, Header, HTTPException, Request
 
 from bva.db import connect, init_db
 from bva.mcp_server.tools import UndoProposalStore
@@ -141,17 +141,27 @@ class SessionManager:
             return list(self._sessions.keys())
 
 
-def _resolve_session_entry(request: Request) -> SessionEntry | None:
-    session_id = validate_session_id(request.headers.get(SESSION_HEADER_NAME))
+def get_session_entry(
+    request: Request,
+    x_bva_session: str | None = Header(
+        default=None,
+        alias=SESSION_HEADER_NAME,
+        description="Optional per-session workspace ID (8-64 chars: A-Za-z0-9_-).",
+    ),
+) -> SessionEntry | None:
+    """Resolve optional X-BVA-Session header into an isolated SessionEntry."""
+    session_id = validate_session_id(x_bva_session)
     if session_id is None:
         return None
     manager: SessionManager = request.app.state.session_manager
     return manager.get_or_create(session_id)
 
 
-def get_db(request: Request) -> Iterator[sqlite3.Connection]:
+def get_db(
+    request: Request,
+    entry: SessionEntry | None = Depends(get_session_entry),
+) -> Iterator[sqlite3.Connection]:
     """Open a fresh SQLite connection (session-scoped when X-BVA-Session is set)."""
-    entry = _resolve_session_entry(request)
     db_path = entry.db_path if entry is not None else request.app.state.db_path
     conn = connect(db_path)
     try:
@@ -160,17 +170,21 @@ def get_db(request: Request) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
-def get_proposal_store(request: Request) -> ProposalStore:
+def get_proposal_store(
+    request: Request,
+    entry: SessionEntry | None = Depends(get_session_entry),
+) -> ProposalStore:
     """Return the session-scoped or default ProposalStore."""
-    entry = _resolve_session_entry(request)
     if entry is not None:
         return entry.proposal_store
     return request.app.state.proposal_store
 
 
-def get_undo_store(request: Request) -> UndoProposalStore:
+def get_undo_store(
+    request: Request,
+    entry: SessionEntry | None = Depends(get_session_entry),
+) -> UndoProposalStore:
     """Return the session-scoped or default UndoProposalStore."""
-    entry = _resolve_session_entry(request)
     if entry is not None:
         return entry.undo_store
     return request.app.state.undo_store
