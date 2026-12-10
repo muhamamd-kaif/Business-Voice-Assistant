@@ -431,3 +431,170 @@ def test_remote_client_sends_x_bva_session_header(monkeypatch) -> None:
     env_client = get_remote_client_from_env(session_id="shop_env_888")
     assert env_client is not None
     assert env_client.session_id == "shop_env_888"
+
+
+def test_unknown_customer_save_shows_preview_with_new_customer_name_and_no_row_until_confirm() -> None:
+    from bva.llm import FakeLLMClient
+
+    snap = _sample_snapshot()
+    snap["customers"] = []
+    snap["transactions"] = []
+    proposal_bodies: list[dict] = []
+    confirmed_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/proposals":
+            body = json.loads(request.content.decode("utf-8"))
+            proposal_bodies.append(body)
+            return httpx.Response(
+                201,
+                json={
+                    "proposal_id": "prop_new_ali",
+                    "type": "credit_sale",
+                    "customer_id": None,
+                    "customer_name": None,
+                    "pending_customer_name": body["new_customer_name"],
+                    "pending_customer_phone": body.get("new_customer_phone"),
+                    "lines": [
+                        {
+                            "item_id": 42,
+                            "item_name": "chawal",
+                            "unit": "kg",
+                            "quantity": "2",
+                            "unit_price": 280,
+                            "line_total": 560,
+                        }
+                    ],
+                    "total_amount": 560,
+                    "source_text": body["source_text"],
+                    "status": "pending",
+                    "created_at": "2026-12-10T06:00:00Z",
+                    "expires_at": "2026-12-10T06:05:00Z",
+                    "transaction_id": None,
+                },
+            )
+        if request.method == "POST" and request.url.path == "/proposals/prop_new_ali/confirm":
+            confirmed_ids.append("prop_new_ali")
+            return httpx.Response(
+                200,
+                json={
+                    "proposal": {
+                        "proposal_id": "prop_new_ali",
+                        "type": "credit_sale",
+                        "customer_id": 1,
+                        "customer_name": "Ali",
+                        "pending_customer_name": "Ali",
+                        "pending_customer_phone": "0300-1234567",
+                        "lines": [],
+                        "total_amount": 560,
+                        "source_text": "Ali ko 2 kilo chawal udhaar",
+                        "status": "confirmed",
+                        "created_at": "2026-12-10T06:00:00Z",
+                        "expires_at": "2026-12-10T06:05:00Z",
+                        "transaction_id": 1,
+                    },
+                    "transaction": {
+                        "id": 1,
+                        "timestamp": "2026-12-10T06:00:10Z",
+                        "type": "credit_sale",
+                        "customer_id": 1,
+                        "total_amount": 560,
+                        "reverses_id": None,
+                        "source_text": "Ali ko 2 kilo chawal udhaar",
+                        "confirmed_at": "2026-12-10T06:00:10Z",
+                        "lines": [],
+                    },
+                    "low_stock_warnings": [],
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url.path}")
+
+    fake_llm = FakeLLMClient(
+        default_response={
+            "intent": "credit_sale",
+            "customer_name": "Ali",
+            "items": [{"name": "chawal", "quantity": 2, "unit": "kg"}],
+            "amount": None,
+            "missing_slots": [],
+            "questions": [],
+        }
+    )
+    client = RemoteAPIClient(
+        "http://testserver", transport=httpx.MockTransport(handler)
+    )
+    with closing(build_mirror_conn(snap)) as mirror_conn:
+        store = ProposalStore()
+        undo_store = UndoProposalStore()
+
+        # Step 1: Initial Process asks unknown-customer question (no proposal yet)
+        initial = process_command_agent(
+            mirror_conn,
+            store,
+            undo_store,
+            "Ali ko 2 kilo chawal udhaar",
+            llm_client=fake_llm,
+            allow_new_customer=False,
+            disambiguate_existing_customer=True,
+            remote_client=client,
+        )
+        assert initial.proposal is None
+        assert initial.parsed.customer_name is not None
+        assert initial.parsed.customer_name.lower() == "ali"
+        assert proposal_bodies == []
+        assert mirror_conn.execute("SELECT COUNT(*) FROM customers;").fetchone()[0] == 0
+
+        # Step 2: Save with name+phone stages one preview with new_customer_name (no customer_id)
+        saved = process_command_agent(
+            mirror_conn,
+            store,
+            undo_store,
+            "Ali ko 2 kilo chawal udhaar",
+            llm_client=fake_llm,
+            allow_new_customer=False,
+            disambiguate_existing_customer=True,
+            create_new_customer_name="Ali",
+            new_customer_phone="0300-1234567",
+            remote_client=client,
+        )
+        assert saved.error is None
+        assert saved.proposal is not None
+        assert saved.proposal.status == "pending"
+        assert saved.proposal.pending_customer_name == "Ali"
+        assert saved.proposal.pending_customer_phone == "0300-1234567"
+        assert len(proposal_bodies) == 1
+        assert "customer_id" not in proposal_bodies[0]
+        assert proposal_bodies[0]["new_customer_name"] == "Ali"
+        assert proposal_bodies[0]["new_customer_phone"] == "0300-1234567"
+        assert mirror_conn.execute("SELECT COUNT(*) FROM customers;").fetchone()[0] == 0
+
+        # Step 3: Confirm writes to backend
+        conf = confirm_ui_proposal(
+            mirror_conn, store, "prop_new_ali", remote_client=client
+        )
+        assert conf.ok is True
+        assert confirmed_ids == ["prop_new_ali"]
+
+
+def test_missing_quantity_shows_missing_qty_message_instead_of_customer_loop(
+    tmp_path, monkeypatch
+) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.delenv("API_BASE_URL", raising=False)
+    db_path = (tmp_path / "missing_qty.db").as_posix()
+    at = AppTest.from_string(
+        f"from pathlib import Path\nfrom bva.ui.app import render_app\nrender_app(Path({db_path!r}))",
+        default_timeout=15,
+    ).run()
+    at.sidebar.radio(key="bva_parser_mode").set_value("Rules only").run()
+    at.text_input(key="bva_command_text").set_value("Ali ko doodh udhaar").run()
+    at.button(key="bva_process_btn").click().run()
+
+    # Unknown customer prompt appears; click Haan -> Save
+    at.button(key="bva_unres_cust_haan_btn").click().run()
+    at.text_input(key="bva_new_cust_name").set_value("Ali").run()
+    at.button(key="bva_new_cust_save_btn").click().run()
+
+    warnings = [w.value for w in at.warning]
+    assert any("Item aur quantity" in w for w in warnings)
+    assert not any("Naya customer add karein?" in w for w in warnings)

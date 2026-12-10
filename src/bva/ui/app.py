@@ -189,10 +189,12 @@ def _fetch_or_get_cached_rewrite(conn, original_text: str) -> RewriteResult:
     return cache[key]
 
 
-def _reset_flow_substates() -> None:
+def _reset_flow_substates(*, clear_saved_customer: bool = True) -> None:
     """Clear transient one-question-at-a-time UI form states."""
     st.session_state["bva_new_customer_form_name"] = None
     st.session_state["bva_sahi_naam_open"] = False
+    if clear_saved_customer:
+        st.session_state["bva_saved_new_customer"] = None
 
 
 def _on_stock_upd_search_change() -> None:
@@ -461,7 +463,8 @@ def _on_save_new_customer_form(db_path: Path) -> None:
         return
     phone = st.session_state.get("bva_new_cust_phone", "").strip()
     st.session_state["bva_new_cust_form_error"] = None
-    _reset_flow_substates()
+    _reset_flow_substates(clear_saved_customer=False)
+    st.session_state["bva_saved_new_customer"] = (naam, phone or None)
     current_text = st.session_state.get("bva_command_text", "")
     try:
         with closing(_open_ui_conn(db_path)) as cb_conn:
@@ -819,18 +822,44 @@ def _render_process_result(
         _render_details_expander(res, db_path)
         return
 
+    saved_new_customer = st.session_state.get("bva_saved_new_customer")
+    missing_qty_or_item = (
+        parsed.intent in ("credit_sale", "cash_sale", "stock_purchase")
+        and (
+            not parsed.items
+            or any(slot.quantity is None for slot in parsed.items)
+            or "quantity" in parsed.missing_slots
+            or "items" in parsed.missing_slots
+        )
+    ) or (bool(saved_new_customer) and not res.error and not parsed.items)
+    if missing_qty_or_item and res.proposal is None:
+        with st.container(border=True):
+            st.warning(
+                "Item aur quantity (maslan: '1 litre doodh' ya '2 kilo chawal') "
+                "likh kar dubara Process karein."
+            )
+            st.button(
+                "Cancel",
+                key="bva_item_unknown_cancel_btn",
+                on_click=_on_clear_last_result,
+                use_container_width=True,
+            )
+        _render_details_expander(res, db_path)
+        return
+
     # Priority 3b: Multiple matching customers
     if res.customer_disambiguation is not None:
         _render_customer_disambiguation(res.customer_disambiguation, db_path)
         _render_details_expander(res, db_path)
         return
 
-    # Priority 3c: Unknown customer name (never shown for cash_sale)
+    # Priority 3c: Unknown customer name (never shown for cash_sale or after Save)
     if (
         parsed.intent != "cash_sale"
         and parsed.customer_name
         and (parsed.customer_resolution is None or parsed.customer_resolution.match is None)
         and (res.proposal is None or not res.proposal.pending_customer_name)
+        and not saved_new_customer
     ):
         _render_unknown_customer_step(conn, parsed, db_path)
         _render_details_expander(res, db_path)
